@@ -56,10 +56,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-latest
             target: aarch64-apple-darwin
             artifact: ibr-proxy-macos-arm64
-          - runner: macos-14
+          - runner: macos-latest
             target: x86_64-apple-darwin
             artifact: ibr-proxy-macos-x64
     runs-on: ${{ matrix.runner }}
@@ -90,9 +90,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: |
-            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            target/${{ matrix.target }}/release/bundle/dmg/*.txt
+          path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
 
   publish-release:
     needs: [build-windows, build-macos]

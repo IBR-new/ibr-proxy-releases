@@ -158,7 +158,7 @@ pub async fn run_ipc_server(
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)
         .map_err(|e| format!("Не удалось открыть Unix Socket {socket_path}: {e}"))?;
-    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660));
+    let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o666));
 
     loop {
         tokio::select! {

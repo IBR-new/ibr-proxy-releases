@@ -492,6 +492,18 @@ pub fn build_tun_config(
         "direct"
     };
 
+    let mut tun_inbound = Map::new();
+    tun_inbound.insert("type".to_string(), json!("tun"));
+    tun_inbound.insert("tag".to_string(), json!("tun-in"));
+    // Windows Wintun allows custom adapter names; macOS XNU strictly requires utun[0-9]* (auto-allocated when omitted).
+    if cfg!(windows) {
+        tun_inbound.insert("interface_name".to_string(), json!("ibr-tun"));
+    }
+    tun_inbound.insert("address".to_string(), json!(["172.19.0.1/30"]));
+    tun_inbound.insert("mtu".to_string(), json!(1400));
+    tun_inbound.insert("auto_route".to_string(), json!(true));
+    tun_inbound.insert("strict_route".to_string(), json!(false));
+
     json!({
         "log": {
             "level": "info",
@@ -534,15 +546,7 @@ pub fn build_tun_config(
             "strategy": "ipv4_only"
         },
         "inbounds": [
-            {
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": "ibr-tun",
-                "address": ["172.19.0.1/30"],
-                "mtu": 1400,
-                "auto_route": true,
-                "strict_route": false
-            },
+            Value::Object(tun_inbound),
             {
                 "type": "mixed",
                 "tag": "watchdog-in",
