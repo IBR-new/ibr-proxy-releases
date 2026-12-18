@@ -1,0 +1,26 @@
+# Dependencies & build artifacts
+.toolchain/
+node_modules/
+target/
+dist/
+*.log
+.DS_Store
+Thumbs.db
+
+# Downloaded/built sidecar binaries (fetched via scripts/fetch-sidecars.*)
+src-tauri/binaries/*.exe
+src-tauri/binaries/*.dll
+src-tauri/binaries/sing-box-*
+src-tauri/binaries/ibr-proxy-service*
+!src-tauri/binaries/.gitkeep
+
+# Build output installers copied to project root
+/*-setup.exe
+/*.dmg
+
+# Local env/secrets if ever created
+.env
+.env.*
+
+# Local workspace reference files
+/skill-tz-*
