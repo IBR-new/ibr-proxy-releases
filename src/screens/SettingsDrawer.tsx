@@ -58,7 +58,8 @@ export function SettingsDrawer() {
   const [logs, setLogs] = useState<string[] | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const checkingUpdate = useAppStore((s) => s.checkingUpdate);
+  const updateResult = useAppStore((s) => s.updateResult);
 
   if (!isOpen) return null;
 
@@ -84,15 +85,6 @@ export function SettingsDrawer() {
       setTimeout(() => setCopied(false), 2000);
     } finally {
       setLoadingLogs(false);
-    }
-  };
-
-  const handleManualUpdateCheck = async () => {
-    setCheckingUpdate(true);
-    try {
-      await checkUpdates();
-    } finally {
-      setCheckingUpdate(false);
     }
   };
 
@@ -145,7 +137,7 @@ export function SettingsDrawer() {
               onChange={(v) => updateSettings({ kill_switch: v })}
             />
             <ToggleRow
-              title="Проверять обновления (GitHub)"
+              title="Проверять обновления при запуске"
               description="Показывать уведомление о новой версии IBR Proxy"
               checked={settings.check_updates}
               onChange={(v) => updateSettings({ check_updates: v })}
@@ -235,14 +227,17 @@ export function SettingsDrawer() {
             </div>
             <button
               type="button"
-              onClick={handleManualUpdateCheck}
+              onClick={checkUpdates}
               disabled={checkingUpdate}
               className="inline-flex items-center gap-1 hover:text-[#F2F1EE] transition-colors cursor-pointer"
             >
               <RefreshCw className={`w-3 h-3 ${checkingUpdate ? "animate-spin" : ""}`} />
-              <span>Проверить</span>
+              <span>{checkingUpdate ? "Проверяем…" : "Проверить"}</span>
             </button>
           </div>
+          <p className="text-[11px] leading-relaxed text-[#F2F1EE]/75" aria-live="polite">
+            {checkingUpdate ? "Получаем данные GitHub…" : updateResult ?? "Проверок обновлений ещё не было"}
+          </p>
         </div>
       </div>
     </div>

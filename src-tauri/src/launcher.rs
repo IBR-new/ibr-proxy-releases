@@ -301,6 +301,10 @@ impl LocalGateway {
                 spawn_isolated_browser(target, port, &envs)?;
             }
             LaunchKind::CliAgent => {
+                #[cfg(target_os = "macos")]
+                let cli_cmd = item.target_path.as_deref()
+                    .ok_or_else(|| format!("Не найден путь к {}", item.name))?;
+                #[cfg(not(target_os = "macos"))]
                 let cli_cmd = item
                     .cli_command
                     .as_deref()
@@ -319,9 +323,13 @@ impl LocalGateway {
             guard.snapshot()
         };
 
+        let mut message = format!("{} запущен через прокси ({})", item.name, profile.name);
+        if cfg!(target_os = "macos") && (matches!(item.launch_kind, LaunchKind::CliAgent | LaunchKind::AiTerminal) || item.id == "zed") {
+            message = format!("{}: заданы переменные прокси. Программа может их игнорировать.", item.name);
+        }
         Ok(LaunchAppResponse::Launched {
             gateway,
-            message: format!("{} запущен через прокси ({})", item.name, profile.name),
+            message,
         })
     }
 }
@@ -425,6 +433,30 @@ async fn terminate_process_gracefully(proc_name: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_electron_bundle(target: &str) -> bool {
+    let contents = std::path::Path::new(target).join("Contents");
+    // Some builds rename Electron Framework but still ship the app archive.
+    contents.join("Resources/app.asar").is_file()
+        || contents.join("Frameworks/Electron Framework.framework").is_dir()
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_open(cmd: &mut Command) -> Result<(), String> {
+    let output = cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|e| format!("Не удалось запустить приложение на macOS: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "macOS не открыла приложение ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 fn spawn_gui_app(
     target: &str,
     port: u16,
@@ -459,15 +491,10 @@ fn spawn_gui_app(
         for (k, v) in envs {
             cmd.arg("--env").arg(format!("{k}={v}"));
         }
-        if chromium_flags {
+        if chromium_flags || is_electron_bundle(target) {
             cmd.arg("--args").arg(&proxy_arg).arg(bypass_arg);
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить приложение на macOS: {e}"))?;
-        Ok(())
+        run_macos_open(&mut cmd)
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -528,12 +555,7 @@ fn spawn_isolated_browser(
             "--no-first-run",
             "--no-default-browser-check",
         ]);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Не удалось открыть AI Браузер на macOS: {e}"))?;
-        Ok(())
+        run_macos_open(&mut cmd)
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -606,9 +628,10 @@ fn spawn_proxied_terminal(
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::PermissionsExt;
-        let script_path = std::env::temp_dir().join(format!("ibr-proxy-{app_id}.command"));
+        let script_path = std::env::temp_dir().join(format!("ibr-proxy-{app_id}-{}.command", uuid::Uuid::new_v4()));
         let mut lines = vec![
             "#!/usr/bin/env bash".to_string(),
+            "rm -f -- \"$0\"".to_string(),
             "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.claude/local:$HOME/.npm-global/bin:$HOME/.bun/bin:$PATH\"".to_string(),
         ];
         for (k, v) in envs {
@@ -620,7 +643,11 @@ fn spawn_proxied_terminal(
             profile_name.replace('\'', "")
         ));
         if let Some(cli) = cli_cmd {
-            lines.push(cli.to_string());
+            let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+            if let Some(dir) = std::path::Path::new(cli).parent().and_then(|d| d.to_str()) {
+                lines.push(format!("export PATH={}:\"$PATH\"", quote(dir)));
+            }
+            lines.push(quote(cli));
         }
         lines.push("exec \"${SHELL:-/bin/zsh}\" -i".to_string());
         std::fs::write(&script_path, lines.join("\n") + "\n")
@@ -632,12 +659,7 @@ fn spawn_proxied_terminal(
         } else {
             "Terminal"
         };
-        Command::new("open")
-            .args(["-a", term_app])
-            .arg(&script_path)
-            .spawn()
-            .map_err(|e| format!("Не удалось открыть терминал на macOS: {e}"))?;
-        Ok(())
+        run_macos_open(Command::new("open").args(["-a", term_app]).arg(&script_path))
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]

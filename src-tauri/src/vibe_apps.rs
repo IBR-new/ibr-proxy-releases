@@ -116,6 +116,16 @@ fn resolve_gui_target(
     // 2. Fallback to well-known direct install paths
     if let Some(path) = find_first_existing(candidate_paths) {
         let icon = extract_icon_for_path(&path);
+        #[cfg(target_os = "macos")]
+        let proc_name = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleExecutable", "raw"])
+            .arg(path.join("Contents/Info.plist"))
+            .output().ok().filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| exe_names.first().map(|name| name.to_string()));
+        #[cfg(not(target_os = "macos"))]
         let proc_name = exe_names
             .first()
             .map(|s| (*s).to_string())

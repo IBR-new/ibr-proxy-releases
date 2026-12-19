@@ -1,9 +1,6 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use tauri::State;
-
-use crate::commands::profiles::AppState;
 
 const RELEASES_API_URL: &str = "https://api.github.com/repos/IBR-new/ibr-proxy-releases/releases/latest";
 
@@ -38,31 +35,26 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 }
 
 #[tauri::command]
-pub async fn check_for_updates(state: State<'_, AppState>) -> Result<Option<UpdateInfo>, String> {
-    let check_enabled = state.config.read().await.settings.check_updates;
-    if !check_enabled {
-        return Ok(None);
-    }
-
+pub async fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
+    // The startup preference is checked by the caller. Manual checks always run.
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let Ok(client) = Client::builder()
-        .timeout(Duration::from_secs(4))
+    let resp = Client::builder()
+        .timeout(Duration::from_secs(12))
         .user_agent(format!("IBR-Proxy/{current_version}"))
         .build()
-    else {
-        return Ok(None);
-    };
-
-    let Ok(resp) = client.get(RELEASES_API_URL).send().await else {
-        return Ok(None);
-    };
+        .map_err(|_| "Не удалось создать HTTP-клиент")?
+        .get(RELEASES_API_URL).send().await
+        .map_err(|e| if e.is_timeout() { "GitHub не ответил за 12 секунд" }
+            else { "Нет соединения с GitHub. Проверьте сеть и повторите попытку" })?;
     if !resp.status().is_success() {
-        return Ok(None);
+        return Err(format!("Ошибка GitHub (HTTP {})", resp.status().as_u16()));
     }
-
-    let Ok(release) = resp.json::<GithubRelease>().await else {
-        return Ok(None);
-    };
+    let release = resp.json::<GithubRelease>().await
+        .map_err(|_| "Не удалось прочитать данные релиза GitHub")?;
+    if parse_semver(&release.tag_name).is_none() ||
+        !release.html_url.starts_with("https://github.com/IBR-new/ibr-proxy-releases/releases/") {
+        return Err("Некорректная версия или ссылка на релиз GitHub".into());
+    }
 
     if is_newer_version(&current_version, &release.tag_name) {
         Ok(Some(UpdateInfo {

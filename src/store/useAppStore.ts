@@ -22,6 +22,8 @@ interface AppStore {
   tunnelStatus: TunnelStatusPayload;
   gatewayStatus: GatewayStatus;
   singboxReady: boolean;
+  checkingUpdate: boolean;
+  updateResult: string | null;
   updateInfo: UpdateInfo | null;
 
   vibeApps: VibeAppItem[];
@@ -94,7 +96,7 @@ const DEFAULT_GATEWAY: GatewayStatus = {
 
 export const useAppStore = create<AppStore>((set, get) => ({
   loaded: false,
-  appVersion: "0.1.0",
+  appVersion: "0.1.1",
   config: DEFAULT_CONFIG,
   tunnelStatus: {
     state: "service_missing",
@@ -104,6 +106,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   gatewayStatus: DEFAULT_GATEWAY,
   singboxReady: false,
+  checkingUpdate: false,
+  updateResult: localStorage.getItem("lastUpdateResult"),
   updateInfo: null,
 
   vibeApps: [],
@@ -128,7 +132,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const data = await invoke<BootstrapPayload>("get_app_bootstrap");
       set({
         loaded: true,
-        appVersion: data.app_version ?? "0.1.0",
+        appVersion: data.app_version ?? "0.1.1",
         config: data.config,
         tunnelStatus: data.tunnel_status,
         gatewayStatus: data.gateway_status ?? DEFAULT_GATEWAY,
@@ -173,12 +177,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   checkUpdates: async () => {
+    if (get().checkingUpdate) return;
+    set({ checkingUpdate: true });
+    let result: string;
     try {
       const info = await invoke<UpdateInfo | null>("check_for_updates");
       set({ updateInfo: info });
-    } catch {
-      // Silent fail offline
+      result = info ? `Доступна версия ${info.latest_version}` : "Новых версий нет";
+    } catch (error) {
+      result = `Проверка не удалась. ${String(error)}`;
     }
+    const updateResult = `${new Date().toLocaleString("ru-RU")} · ${result}`;
+    set({ checkingUpdate: false, updateResult });
+    localStorage.setItem("lastUpdateResult", updateResult);
   },
 
   fetchDiagnosticLogs: async () => {
