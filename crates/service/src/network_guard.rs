@@ -19,7 +19,7 @@ const CONFLICTING_KEYWORDS: &[&str] = &[
 ];
 
 /// Checks whether another third-party TUN/VPN adapter (not `ibr-tun`) appears active with an IPv4 address.
-pub fn check_conflicting_vpn() -> Option<String> {
+pub fn check_conflicting_vpn(_running: bool) -> Option<String> {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("ipconfig");
@@ -37,23 +37,10 @@ pub fn check_conflicting_vpn() -> Option<String> {
 
     #[cfg(target_os = "macos")]
     {
-        let Ok(out) = Command::new("netstat").args(["-rn", "-f", "inet"]).output() else {
-            return None;
+        return match ibr_proxy_shared::mac_routes::conflicts(_running) {
+            Ok(routes) => routes.first().map(|name| format!("Маршрут через {name} ещё активен. Отключите VPN в приложении, которое создало туннель, и повторите запуск.")),
+            Err(message) => Some(message),
         };
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 4
-                && (cols[0] == "0/1" || cols[0] == "128.0/1" || cols[0] == "default")
-                && cols[3].starts_with("utun")
-            {
-                return Some(format!(
-                    "На Mac уже активен другой VPN-туннель ({}). Выключите его, чтобы IBR Proxy мог работать точечно только для выбранных программ.",
-                    cols[3]
-                ));
-            }
-        }
-        return None;
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]

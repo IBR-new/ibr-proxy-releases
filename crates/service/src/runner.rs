@@ -149,8 +149,13 @@ impl TunnelController {
             .lifecycle
             .try_lock()
             .map_err(|_| ("busy".into(), "Служба уже переключает туннель.".into()))?;
-        if !is_reload {
-            if let Some(vpn_warn) = network_guard::check_conflicting_vpn() {
+        if !is_reload || cfg!(target_os = "macos") {
+            let running = self.inner.lock().await.child.as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+            if let Some(vpn_warn) = network_guard::check_conflicting_vpn(running) {
+                if running {
+                    return Err(("vpn_conflict".into(), vpn_warn));
+                }
                 let mut guard = self.inner.lock().await;
                 guard.state = TunnelState::Error;
                 guard.message = Some(vpn_warn.clone());

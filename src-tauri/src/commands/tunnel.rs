@@ -107,7 +107,15 @@ pub async fn start_tunnel(
         *state.tunnel_status.write().await = installed;
     }
 
-    match ipc_client::send_request(ServiceRequest::StartTunnel(payload)).await? {
+    let running = matches!(current.state, TunnelState::Active | TunnelState::Degraded)
+        || (cfg!(target_os = "macos")
+            && current.state == TunnelState::Error
+            && current.probe_port.is_some());
+    #[cfg(target_os = "macos")]
+    super::mac_vpn::prepare(running).await?;
+    match ipc_client::send_request(route_request(payload, running && cfg!(target_os = "macos")))
+        .await?
+    {
         ServiceResponse::Status(s) => {
             *state.tunnel_status.write().await = s.clone();
             tray::refresh_tray(&app, &cfg, &s.state);
@@ -268,7 +276,10 @@ pub async fn set_routes(state: &AppState, routes: &AppRoutes) -> Result<(), Stri
         let cfg = state.config.read().await.clone();
         let mut payload = build_start_payload(&cfg).await?;
         apply_routes(&mut payload, routes)?;
-        let running = matches!(current.state, TunnelState::Active | TunnelState::Degraded);
+        let running = matches!(current.state, TunnelState::Active | TunnelState::Degraded)
+            || (cfg!(target_os = "macos")
+                && current.state == TunnelState::Error
+                && current.probe_port.is_some());
         if !running
             && (current.state == TunnelState::ServiceMissing
                 || matches!(ipc_client::send_request(ServiceRequest::Ping).await?,
@@ -276,6 +287,8 @@ pub async fn set_routes(state: &AppState, routes: &AppRoutes) -> Result<(), Stri
         {
             ipc_client::install_service_elevated().await?;
         }
+        #[cfg(target_os = "macos")]
+        super::mac_vpn::prepare(running).await?;
         route_request(payload, running)
     };
     match ipc_client::send_request(request).await? {
