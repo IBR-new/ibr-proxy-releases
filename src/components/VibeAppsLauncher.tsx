@@ -138,9 +138,9 @@ export function VibeAppsLauncher() {
         ) : (
           vibeApps.map((item) => {
             const isLaunching = launchingAppId === item.id;
-            const needsRestartConfirm = confirmRestartApp?.id === item.id;
             const isRunningViaUs =
               gatewayStatus.active && gatewayStatus.launched_apps.includes(item.id);
+            const needsRestartConfirm = !isRunningViaUs && confirmRestartApp?.id === item.id;
 
             if (!item.installed) {
               return (
@@ -201,7 +201,15 @@ export function VibeAppsLauncher() {
                     </div>
                   </div>
 
-                  {!needsRestartConfirm && (
+                  {isRunningViaUs && (
+                    <span
+                      role="status"
+                      className="shrink-0 px-3 py-1.5 text-[11.5px] font-semibold text-[#4ADE80]"
+                    >
+                      Запущено
+                    </span>
+                  )}
+                  {!isRunningViaUs && !needsRestartConfirm && (
                     <button
                       type="button"
                       disabled={Boolean(launchingAppId)}
