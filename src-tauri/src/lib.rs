@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod guard;
 pub mod commands;
 pub mod config_store;
 pub mod ipc_client;
@@ -32,6 +34,12 @@ use updater_check::check_for_updates;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    if let Some(mode) = std::env::args().nth(1) {
+        if matches!(mode.as_str(), "--guard-system" | "--guard-gateway") {
+            return guard::run(&mode);
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             tray::show_main_window(app);
@@ -135,11 +143,11 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Close-to-tray: clicking X hides main window while keeping tunnel running in tray
+
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    let _ = window.hide();
+                    window.app_handle().exit(0);
                 }
             }
         })
@@ -167,6 +175,16 @@ pub fn run() {
             check_for_updates,
             updater_check::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running IBR Proxy");
+        .build(tauri::generate_context!())
+        .expect("error while building IBR Proxy")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(async {
+                    let state = app.state::<AppState>();
+                    let _lock = state.app_routes.lock().await;
+                    state.gateway.stop().await;
+                    let _ = ipc_client::send_request(ServiceRequest::StopTunnel).await;
+                });
+            }
+        });
 }

@@ -1,4 +1,4 @@
-use ibr_proxy_shared::models::{AppConfig, AppSource, SelectedApp, TunnelState};
+use ibr_proxy_shared::models::{AppConfig, AppSource, SelectedApp};
 use serde::Serialize;
 use tauri::State;
 
@@ -250,44 +250,16 @@ pub async fn launch_vibe_app(
         .find(|a| a.id == app_id)
         .ok_or_else(|| "Программа не найдена в каталоге.".to_string())?;
 
-    let mut routes = state.app_routes.lock().await;
-    let current = crate::ipc_client::query_status_or_missing().await;
-    let global = current.active_apps_count == 0 && matches!(current.state, TunnelState::Active | TunnelState::Degraded);
-    if let Some(confirm) = state.gateway.check_restart(&item, global, force_restart).await? {
+    let _lock = state.app_routes.lock().await;
+    if let Some(confirm) = state.gateway.check_restart(&item, false, force_restart).await? {
         return Ok(confirm);
     }
-    #[cfg(target_os = "macos")]
-    let rule = tunnel::mac_rule(&item)?;
-    #[cfg(not(target_os = "macos"))]
-    let rule: Option<String> = None;
-
-    let mut pending = routes.clone();
-    if let Some(rule) = rule.as_ref() {
-        pending.insert(rule.clone());
+    let active = state.gateway.status().await.active;
+    let result = state.gateway.launch_app_item(&item, &profile, &secret).await;
+    if result.is_err() && !active {
+        state.gateway.stop().await;
     }
-    let changed = rule.is_some() && !global &&
-        (pending != *routes || current.state != TunnelState::Active || current.active_apps_count != pending.len());
-    if changed {
-        state.gateway.ensure_running(&profile, &secret).await?;
-        tunnel::set_routes(&state, &pending).await?;
-    }
-    match state.gateway.launch_app_item(&item, &profile, &secret).await {
-        Ok(mut response) => {
-            *routes = pending;
-            if rule.is_some() && !global {
-                if let LaunchAppResponse::Launched { message, .. } = &mut response {
-                    *message = format!("{} запущен через прокси ({})", item.name, profile.name);
-                }
-            }
-            Ok(response)
-        }
-        Err(e) => {
-            if changed {
-                tunnel::set_routes(&state, &routes).await?;
-            }
-            Err(e)
-        }
-    }
+    result
 }
 
 #[tauri::command]
@@ -297,10 +269,6 @@ pub async fn get_gateway_status(state: State<'_, AppState>) -> Result<GatewaySta
 
 #[tauri::command]
 pub async fn stop_local_gateway(state: State<'_, AppState>) -> Result<GatewayStatus, String> {
-    let mut routes = state.app_routes.lock().await;
-    if crate::ipc_client::query_status_or_missing().await.active_apps_count > 0 {
-        tunnel::set_routes(&state, &Default::default()).await?;
-    }
-    routes.clear();
+    let _lock = state.app_routes.lock().await;
     Ok(state.gateway.stop().await)
 }

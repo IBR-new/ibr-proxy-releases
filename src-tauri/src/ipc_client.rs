@@ -20,7 +20,17 @@ pub async fn send_request(req: ServiceRequest) -> Result<ServiceResponse, String
             return Err("Обновите фоновую службу в настройках и повторите запуск.".into());
         }
     }
-    exchange(req).await
+    #[cfg(target_os = "macos")]
+    if matches!(req, ServiceRequest::StartTunnel(_) | ServiceRequest::ReloadRules(_)) {
+        crate::guard::arm()?;
+    }
+    let stopping = matches!(req, ServiceRequest::StopTunnel);
+    let result = exchange(req).await;
+    #[cfg(target_os = "macos")]
+    if stopping && matches!(&result, Ok(ServiceResponse::Status(s)) if s.state == TunnelState::Disconnected) {
+        crate::guard::disarm();
+    }
+    result
 }
 
 async fn exchange(req: ServiceRequest) -> Result<ServiceResponse, String> {

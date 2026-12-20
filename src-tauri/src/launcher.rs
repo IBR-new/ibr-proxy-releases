@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::sleep;
 
+#[cfg(not(target_os = "macos"))]
 use crate::prober;
 use crate::vibe_apps::{LaunchKind, VibeAppItem};
 
@@ -86,7 +87,10 @@ impl GatewayInner {
 
     fn stop_child(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(not(target_os = "macos"))]
             let _ = child.kill();
+            #[cfg(target_os = "macos")]
+            drop(child.stdin.take());
             let _ = child.wait();
         }
         if let Some(path) = self.config_path.take() {
@@ -168,6 +172,7 @@ impl LocalGateway {
         profile: &ProxyProfile,
         secret: &ProfileSecret,
     ) -> Result<u16, String> {
+        #[cfg(not(target_os = "macos"))]
         let singbox = prober::resolve_singbox_binary().ok_or_else(|| {
             "Не найден бинарник ядра sing-box для запуска локального шлюза.".to_string()
         })?;
@@ -194,13 +199,19 @@ impl LocalGateway {
             let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
         }
 
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut wrapper = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+            wrapper.arg("--guard-gateway").arg(cfg_path.file_name().unwrap());
+            wrapper
+        };
+        #[cfg(not(target_os = "macos"))]
         let mut cmd = Command::new(&singbox);
-        cmd.arg("run")
-            .arg("-c")
-            .arg(&cfg_path)
-            .stdin(Stdio::null())
+        #[cfg(not(target_os = "macos"))]
+        cmd.arg("run").arg("-c").arg(&cfg_path);
+        cmd.stdin(if cfg!(target_os = "macos") { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
 
         #[cfg(windows)]
         {
@@ -225,7 +236,10 @@ impl LocalGateway {
                 break;
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
+                #[cfg(not(target_os = "macos"))]
+            let _ = child.kill();
+            #[cfg(target_os = "macos")]
+            drop(child.stdin.take());
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&cfg_path);
                 return Err("Таймаут запуска локального прокси-шлюза (2.5 сек).".into());
@@ -328,7 +342,7 @@ impl LocalGateway {
         };
 
         let mut message = format!("{} запущен через прокси ({})", item.name, profile.name);
-        if cfg!(target_os = "macos") && (matches!(item.launch_kind, LaunchKind::CliAgent | LaunchKind::AiTerminal) || item.id == "zed") {
+        if cfg!(target_os = "macos") && (matches!(item.launch_kind, LaunchKind::CliAgent | LaunchKind::AiTerminal) || matches!(item.launch_kind, LaunchKind::EnvGuiApp)) {
             message = format!("{}: заданы переменные прокси. Программа может их игнорировать.", item.name);
         }
         Ok(LaunchAppResponse::Launched {

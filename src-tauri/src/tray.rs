@@ -1,4 +1,4 @@
-use ibr_proxy_shared::ipc::ServiceRequest;
+
 use ibr_proxy_shared::models::{AppConfig, TunnelState};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -202,13 +202,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 return;
             }
             if id == "tray_quit" {
-                let handle = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = handle.state::<AppState>();
-                    let _ = state.gateway.stop().await;
-                    let _ = ipc_client::send_request(ServiceRequest::StopTunnel).await;
-                    handle.exit(0);
-                });
+                app.exit(0);
                 return;
             }
             if id == "tray_toggle" {
