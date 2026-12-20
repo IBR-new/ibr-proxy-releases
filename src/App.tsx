@@ -1,4 +1,4 @@
-import { ArrowUpCircle } from "lucide-react";
+import { UpdateDownload } from "./components/UpdateDownload";
 import { useEffect } from "react";
 import { ErrorBanner } from "./components/ErrorBanner";
 import { Header } from "./components/Header";
@@ -12,16 +12,20 @@ import { useAppStore } from "./store/useAppStore";
 export function App() {
   const bootstrap = useAppStore((s) => s.bootstrap);
   const pollTunnelStatus = useAppStore((s) => s.pollTunnelStatus);
+  const switching = useAppStore(s => s.isTogglingTunnel || !!s.launchingAppId || s.tunnelStatus.state === "connecting");
   const updateInfo = useAppStore((s) => s.updateInfo);
   const appVersion = useAppStore((s) => s.appVersion);
 
   useEffect(() => {
     void bootstrap();
+  }, [bootstrap]);
+
+  useEffect(() => {
     const interval = setInterval(() => {
       void pollTunnelStatus();
-    }, 3000);
+    }, switching ? 500 : 3000);
     return () => clearInterval(interval);
-  }, [bootstrap, pollTunnelStatus]);
+  }, [switching, pollTunnelStatus]);
 
   return (
     <div className="relative min-h-full flex flex-col bg-[#0A0B0F] text-[#F2F1EE]">
@@ -38,23 +42,7 @@ export function App() {
         <Header />
 
         <main className="flex-1 overflow-y-auto px-4 pb-6">
-          {updateInfo && (
-            <div className="mt-3 px-3.5 py-2.5 rounded-2xl border border-[#E80F52]/30 bg-[#E80F52]/[0.08] flex items-center justify-between text-xs text-[#F2F1EE]">
-              <span className="inline-flex items-center gap-2">
-                <ArrowUpCircle className="w-3.5 h-3.5 text-[#E80F52]" />
-                <span>Доступна версия v{updateInfo.latest_version}</span>
-              </span>
-              <a
-                href={updateInfo.release_url}
-                target="_blank"
-                rel="noreferrer"
-                className="font-semibold text-[#E80F52] hover:underline"
-              >
-                Скачать →
-              </a>
-            </div>
-          )}
-
+          {updateInfo && <UpdateDownload />}
           <ErrorBanner />
           <SystemProxyHero />
           <VibeAppsLauncher />

@@ -108,7 +108,9 @@ pub fn build_tray_menu<R: Runtime>(
     let status_item = MenuItem::with_id(app, "tray_status", status_menu_label(state), false, None::<&str>)?;
     menu.append(&status_item)?;
 
-    let is_running = matches!(state, TunnelState::Active | TunnelState::Degraded);
+    let selective = app.state::<AppState>().tunnel_status.try_read()
+        .map(|s| s.active_apps_count > 0).unwrap_or(false);
+    let is_running = !selective && matches!(state, TunnelState::Active | TunnelState::Degraded);
     let toggle_label = if is_running {
         "Выключить системный прокси"
     } else {
@@ -214,27 +216,14 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<AppState>();
                     let current = ipc_client::query_status_or_missing().await;
-                    if matches!(current.state, TunnelState::Active | TunnelState::Degraded) {
-                        if let Ok(ibr_proxy_shared::ipc::ServiceResponse::Status(s)) =
-                            ipc_client::send_request(ServiceRequest::StopTunnel).await
-                        {
-                            *state.tunnel_status.write().await = s.clone();
-                            let cfg = state.config.read().await.clone();
-                            refresh_tray(&handle, &cfg, &s.state);
-                        }
+                    let result = if current.active_apps_count == 0 && matches!(current.state, TunnelState::Active | TunnelState::Degraded) {
+                        tunnel::stop_tunnel(handle.clone(), state).await
+                    } else if current.state != TunnelState::ServiceMissing {
+                        tunnel::start_tunnel(handle.clone(), state).await
                     } else {
-                        let cfg = state.config.read().await.clone();
-                        if let Ok(payload) = tunnel::build_start_payload(&cfg).await {
-                            if let Ok(ibr_proxy_shared::ipc::ServiceResponse::Status(s)) =
-                                ipc_client::send_request(ServiceRequest::StartTunnel(payload)).await
-                            {
-                                *state.tunnel_status.write().await = s.clone();
-                                refresh_tray(&handle, &cfg, &s.state);
-                            }
-                        } else {
-                            show_main_window(&handle);
-                        }
-                    }
+                        Err("Служба не установлена".into())
+                    };
+                    if result.is_err() { show_main_window(&handle); }
                 });
                 return;
             }

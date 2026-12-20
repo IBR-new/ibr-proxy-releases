@@ -4,11 +4,12 @@ import { TunnelState } from "../types/ipc";
 
 function statusMeta(
   state: TunnelState,
-  gatewayActive: boolean
+  gatewayActive: boolean,
+  count: number
 ): { label: string; dotClass: string } {
   switch (state) {
     case "active":
-      return { label: "Системный активен", dotClass: "bg-[#E80F52] shadow-[0_0_10px_rgba(232,15,82,0.85)]" };
+      return { label: count ? `Прокси для программ · ${count}` : "Системный активен", dotClass: "bg-[#E80F52] shadow-[0_0_10px_rgba(232,15,82,0.85)]" };
     case "connecting":
       return { label: "Подключение...", dotClass: "bg-[#F2F1EE] animate-pulse" };
     case "degraded":
@@ -31,7 +32,8 @@ export function Header() {
   const setGuideOpen = useAppStore((s) => s.setGuideOpen);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
 
-  const meta = statusMeta(tunnelState, gatewayActive);
+  const count = useAppStore(s => s.tunnelStatus.active_apps_count);
+  const meta = statusMeta(tunnelState, gatewayActive, count);
 
   return (
     <header className="sticky top-0 z-20 flex items-center justify-between px-4 py-3 bg-[#0A0B0F]/75 backdrop-blur-xl border-b border-white/[0.08]">

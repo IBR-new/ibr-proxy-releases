@@ -11,13 +11,29 @@ const PIPE_NAME: &str = r"\\.\pipe\ibr-proxy-service";
 const SOCKET_PATH: &str = "/var/run/ibr-proxy.sock";
 
 pub async fn send_request(req: ServiceRequest) -> Result<ServiceResponse, String> {
+    #[cfg(target_os = "macos")]
+    if let ServiceRequest::StartTunnel(p) | ServiceRequest::ReloadRules(p) = &req {
+        if !p.system_wide
+            && !matches!(exchange(ServiceRequest::Ping).await?,
+            ServiceResponse::Pong { version } if version == env!("CARGO_PKG_VERSION"))
+        {
+            return Err("Обновите фоновую службу в настройках и повторите запуск.".into());
+        }
+    }
+    exchange(req).await
+}
+
+async fn exchange(req: ServiceRequest) -> Result<ServiceResponse, String> {
     let encoded = format!(
         "{}\n",
         serde_json::to_string(&req).map_err(|e| format!("Ошибка сериализации IPC: {e}"))?
     );
 
+    // Two 15 s starts, config validation, retry delay and child shutdown.
     let read_timeout = match req {
-        ServiceRequest::StartTunnel(_) | ServiceRequest::ReloadRules(_) => Duration::from_secs(20),
+        ServiceRequest::StartTunnel(_)
+        | ServiceRequest::ReloadRules(_)
+        | ServiceRequest::StopTunnel => Duration::from_secs(55),
         _ => Duration::from_secs(3),
     };
 
@@ -133,8 +149,20 @@ pub fn resolve_service_binary() -> Option<PathBuf> {
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("..").join("target").join("debug").join(bin_name));
-    candidates.push(manifest_dir.join("..").join("target").join("release").join(bin_name));
+    candidates.push(
+        manifest_dir
+            .join("..")
+            .join("target")
+            .join("debug")
+            .join(bin_name),
+    );
+    candidates.push(
+        manifest_dir
+            .join("..")
+            .join("target")
+            .join("release")
+            .join(bin_name),
+    );
     candidates.into_iter().find(|p| p.is_file())
 }
 

@@ -97,7 +97,7 @@ export function VibeAppsLauncher() {
             <button
               type="button"
               onClick={stopGateway}
-              title="Остановить локальный прокси-шлюз"
+              title="Остановить прокси для запущенных программ"
               className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#E80F52]/12 border border-[#E80F52]/35 text-[10px] font-mono-ibr text-[#F2F1EE]/90 hover:bg-[#E80F52]/25 transition-colors cursor-pointer"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-[#22C55E]" />
@@ -119,7 +119,7 @@ export function VibeAppsLauncher() {
       </div>
 
       <p className="px-0.5 text-[11.5px] leading-snug text-[var(--mute)]">
-        Индивидуальный прокси для программ вайбкодера - остальной ПК и ваш VPN работают как обычно.
+        Нажмите «Запустить», чтобы открыть программу через прокси.
         {vibeApps.length > 0 && (
           <span className="text-[var(--faint)]">
             {" "}
@@ -204,7 +204,7 @@ export function VibeAppsLauncher() {
                   {!needsRestartConfirm && (
                     <button
                       type="button"
-                      disabled={isLaunching}
+                      disabled={Boolean(launchingAppId)}
                       onClick={() => launchVibeApp(item.id, false)}
                       title={
                         hasProfile
@@ -231,7 +231,7 @@ export function VibeAppsLauncher() {
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        disabled={isLaunching}
+                        disabled={Boolean(launchingAppId)}
                         onClick={() => launchVibeApp(item.id, true)}
                         className="btn-crimson inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer"
                       >

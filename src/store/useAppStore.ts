@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
 import {
   AppConfig,
@@ -22,6 +22,9 @@ interface AppStore {
   tunnelStatus: TunnelStatusPayload;
   gatewayStatus: GatewayStatus;
   singboxReady: boolean;
+  downloadPercent: number | null;
+  downloadMessage: string;
+  downloadUpdate: () => Promise<void>;
   checkingUpdate: boolean;
   updateResult: string | null;
   updateInfo: UpdateInfo | null;
@@ -96,7 +99,7 @@ const DEFAULT_GATEWAY: GatewayStatus = {
 
 export const useAppStore = create<AppStore>((set, get) => ({
   loaded: false,
-  appVersion: "0.1.1",
+  appVersion: "0.1.3",
   config: DEFAULT_CONFIG,
   tunnelStatus: {
     state: "service_missing",
@@ -106,6 +109,25 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   gatewayStatus: DEFAULT_GATEWAY,
   singboxReady: false,
+  downloadPercent: null,
+  downloadMessage: "",
+  downloadUpdate: async () => {
+    const { updateInfo, downloadPercent, checkingUpdate } = get();
+    if (!updateInfo || downloadPercent !== null || checkingUpdate) return;
+    set({ downloadPercent: 0, downloadMessage: "" });
+    const progress = new Channel<number>();
+    progress.onmessage = (percent) => {
+      if (get().downloadPercent !== null) set({ downloadPercent: percent });
+    };
+    try {
+      const path = await invoke<string>("download_update", { version: updateInfo.latest_version, progress });
+      set({ downloadMessage: `SHA-256 проверен. Откройте установщик ${path}` });
+    } catch (error) {
+      set({ downloadMessage: `Не удалось скачать. ${String(error)}` });
+    } finally {
+      set({ downloadPercent: null });
+    }
+  },
   checkingUpdate: false,
   updateResult: localStorage.getItem("lastUpdateResult"),
   updateInfo: null,
@@ -132,7 +154,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const data = await invoke<BootstrapPayload>("get_app_bootstrap");
       set({
         loaded: true,
-        appVersion: data.app_version ?? "0.1.1",
+        appVersion: data.app_version ?? "0.1.3",
         config: data.config,
         tunnelStatus: data.tunnel_status,
         gatewayStatus: data.gateway_status ?? DEFAULT_GATEWAY,
@@ -170,19 +192,26 @@ export const useAppStore = create<AppStore>((set, get) => ({
         invoke<TunnelStatusPayload>("poll_tunnel_status"),
         invoke<GatewayStatus>("get_gateway_status"),
       ]);
-      set({ tunnelStatus: status, gatewayStatus: gateway });
+      const previous = get().tunnelStatus;
+      const newError = status.state === "error" && status.message &&
+        (previous.state !== "error" || previous.message !== status.message);
+      set({
+        tunnelStatus: status,
+        gatewayStatus: gateway,
+        ...(newError ? { errorBanner: status.message } : {}),
+      });
     } catch {
       // Ignore transient poll errors
     }
   },
 
   checkUpdates: async () => {
-    if (get().checkingUpdate) return;
+    if (get().checkingUpdate || get().downloadPercent !== null) return;
     set({ checkingUpdate: true });
     let result: string;
     try {
       const info = await invoke<UpdateInfo | null>("check_for_updates");
-      set({ updateInfo: info });
+      set({ updateInfo: info, downloadMessage: "" });
       result = info ? `Доступна версия ${info.latest_version}` : "Новых версий нет";
     } catch (error) {
       result = `Проверка не удалась. ${String(error)}`;
@@ -290,7 +319,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({
         isInstallingService: false,
         tunnelStatus: status,
-        infoBanner: "Фоновая служба готова. Системный прокси теперь включается в 1 клик.",
+        infoBanner: "Фоновая служба готова. Можно включить туннель.",
       });
     } catch (e) {
       set({
@@ -302,7 +331,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   toggleTunnel: async () => {
     const { tunnelStatus, config } = get();
-    const isRunning = tunnelStatus.state === "active" || tunnelStatus.state === "degraded";
+    const isRunning = !tunnelStatus.active_apps_count && (tunnelStatus.state === "active" || tunnelStatus.state === "degraded");
     set({ isTogglingTunnel: true, errorBanner: null, infoBanner: null });
     try {
       if (isRunning) {
@@ -363,12 +392,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
         launchingAppId: null,
         errorBanner: typeof e === "string" ? e : "Не удалось запустить программу через прокси",
       });
+    } finally {
+      void get().pollTunnelStatus();
     }
   },
 
   stopGateway: async () => {
     try {
       const gw = await invoke<GatewayStatus>("stop_local_gateway");
+      void get().pollTunnelStatus();
       set({
         gatewayStatus: gw,
         confirmRestartApp: null,

@@ -1,3 +1,4 @@
+import { UpdateDownload } from "../components/UpdateDownload";
 import { Check, Copy, FileText, Loader2, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { useState } from "react";
 import { useAppStore } from "../store/useAppStore";
@@ -125,17 +126,19 @@ export function SettingsDrawer() {
               onChange={(v) => updateSettings({ start_minimized: v })}
             />
             <ToggleRow
-              title="Автовключение системного прокси"
-              description="Поднимать системный прокси сразу после запуска"
+              title="Автоподключение"
+              description="Включать выбранный режим при запуске"
               checked={settings.auto_connect}
               onChange={(v) => updateSettings({ auto_connect: v })}
             />
-            <ToggleRow
+            {tunnelStatus.active_apps_count > 0 ? (
+              <p className="text-xs text-[var(--mute)]">В выборочном режиме отключён автоматический переход на прямую сеть при отказе прокси.</p>
+            ) : <ToggleRow
               title="Строгий Kill-Switch"
               description="При обрыве прокси блокировать утечку реального IP"
               checked={settings.kill_switch}
               onChange={(v) => updateSettings({ kill_switch: v })}
-            />
+            />}
             <ToggleRow
               title="Проверять обновления при запуске"
               description="Показывать уведомление о новой версии IBR Proxy"
@@ -149,7 +152,7 @@ export function SettingsDrawer() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 font-semibold text-[#F2F1EE]">
                 <ShieldCheck className="w-4 h-4 text-[#E80F52]" />
-                <span>Фоновая служба (Системный прокси)</span>
+                <span>Фоновая служба туннеля</span>
               </div>
               <span
                 className={`text-[11px] font-semibold ${
@@ -214,16 +217,6 @@ export function SettingsDrawer() {
           <div className="pt-3 border-t border-white/[0.08] flex items-center justify-between text-[11px] text-[var(--faint)]">
             <div className="flex items-center gap-2">
               <span className="font-tektur text-[#F2F1EE]/80">IBR-PROXY v{appVersion}</span>
-              {updateInfo && (
-                <a
-                  href={updateInfo.release_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-[#E80F52] font-semibold hover:underline"
-                >
-                  v{updateInfo.latest_version} →
-                </a>
-              )}
             </div>
             <button
               type="button"
@@ -235,6 +228,7 @@ export function SettingsDrawer() {
               <span>{checkingUpdate ? "Проверяем…" : "Проверить"}</span>
             </button>
           </div>
+          {updateInfo && <UpdateDownload />}
           <p className="text-[11px] leading-relaxed text-[#F2F1EE]/75" aria-live="polite">
             {checkingUpdate ? "Получаем данные GitHub…" : updateResult ?? "Проверок обновлений ещё не было"}
           </p>

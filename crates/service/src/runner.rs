@@ -17,6 +17,7 @@ use tokio::time::sleep;
 
 use crate::network_guard;
 
+const TUN_START_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LOG_LINES: usize = 400;
 
 #[cfg(windows)]
@@ -24,6 +25,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct TunnelController {
     inner: Mutex<RunnerInner>,
+    lifecycle: Mutex<()>,
 }
 
 struct RunnerInner {
@@ -43,6 +45,7 @@ struct RunnerInner {
 impl TunnelController {
     pub fn new(console_mode: bool) -> Arc<Self> {
         let ctrl = Arc::new(Self {
+            lifecycle: Mutex::new(()),
             inner: Mutex::new(RunnerInner {
                 state: TunnelState::Disconnected,
                 message: None,
@@ -75,8 +78,11 @@ impl TunnelController {
                 }
             }
         }
-        self.push_log("Служба ibr-proxy-service запущена; выполнена очистка временных конфигов.".into(), &[])
-            .await;
+        self.push_log(
+            "Служба ibr-proxy-service запущена; выполнена очистка временных конфигов.".into(),
+            &[],
+        )
+        .await;
     }
 
     async fn runtime_dir(&self) -> PathBuf {
@@ -87,7 +93,9 @@ impl TunnelController {
         #[cfg(windows)]
         {
             if let Ok(pd) = std::env::var("ProgramData") {
-                return PathBuf::from(pd).join("su.increase.ibr-proxy").join("runtime");
+                return PathBuf::from(pd)
+                    .join("su.increase.ibr-proxy")
+                    .join("runtime");
             }
         }
         #[cfg(target_os = "macos")]
@@ -120,7 +128,9 @@ impl TunnelController {
         let active_apps_count = guard
             .active_payload
             .as_ref()
-            .map(|p| p.selected_apps.len() + p.extra_process_names.len() + p.extra_path_regexes.len())
+            .map(|p| {
+                p.selected_apps.len() + p.extra_process_names.len() + p.extra_path_regexes.len()
+            })
             .unwrap_or(0);
         TunnelStatusPayload {
             state: guard.state.clone(),
@@ -135,6 +145,10 @@ impl TunnelController {
         payload: TunnelStartPayload,
         is_reload: bool,
     ) -> Result<TunnelStatusPayload, (String, String)> {
+        let _operation = self
+            .lifecycle
+            .try_lock()
+            .map_err(|_| ("busy".into(), "Служба уже переключает туннель.".into()))?;
         if !is_reload {
             if let Some(vpn_warn) = network_guard::check_conflicting_vpn() {
                 let mut guard = self.inner.lock().await;
@@ -158,10 +172,9 @@ impl TunnelController {
             guard.stopping_intentional = false;
             guard.soft_bypass = false;
             guard.active_payload = Some(payload.clone());
-            if !is_reload {
-                guard.state = TunnelState::Connecting;
-                guard.message = Some("Поднимаем виртуальный адаптер TUN...".into());
-            }
+            guard.watchdog_port = None;
+            guard.state = TunnelState::Connecting;
+            guard.message = Some("Готовим виртуальный интерфейс TUN…".into());
         }
 
         match self.spawn_singbox_locked(&singbox, &payload, false).await {
@@ -175,7 +188,11 @@ impl TunnelController {
                 self.push_log(
                     format!(
                         "Туннель {} для профиля '{}' (порт мониторинга 127.0.0.1:{}).",
-                        if is_reload { "обновлён" } else { "запущен" },
+                        if is_reload {
+                            "обновлён"
+                        } else {
+                            "запущен"
+                        },
                         payload.profile.name,
                         port
                     ),
@@ -203,6 +220,9 @@ impl TunnelController {
     }
 
     pub async fn apply_soft_bypass(self: &Arc<Self>, enable_bypass: bool) {
+        let Ok(_operation) = self.lifecycle.try_lock() else {
+            return;
+        };
         let Some(payload) = ({
             let guard = self.inner.lock().await;
             if guard.soft_bypass == enable_bypass {
@@ -232,6 +252,7 @@ impl TunnelController {
     }
 
     pub async fn stop_tunnel(&self) -> TunnelStatusPayload {
+        let _operation = self.lifecycle.lock().await;
         {
             let mut guard = self.inner.lock().await;
             guard.stopping_intentional = true;
@@ -249,8 +270,11 @@ impl TunnelController {
             guard.active_payload = None;
             guard.soft_bypass = false;
         }
-        self.push_log("Туннель штатно остановлен, временный конфиг удалён.".into(), &[])
-            .await;
+        self.push_log(
+            "Туннель штатно остановлен, временный конфиг удалён.".into(),
+            &[],
+        )
+        .await;
 
         self.get_status().await
     }
@@ -296,93 +320,150 @@ impl TunnelController {
             let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
         }
 
-        // Pre-validate with `sing-box check -c`
-        let mut check_cmd = std::process::Command::new(singbox_path);
-        check_cmd.arg("check").arg("-c").arg(&cfg_path);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            check_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let check_out = check_cmd
-            .output()
-            .map_err(|e| format!("Не удалось выполнить проверку конфига sing-box: {e}"))?;
-        if !check_out.status.success() {
-            let err = sanitize_log(
-                &String::from_utf8_lossy(&check_out.stderr),
-                &payload.secret.secret_values(),
-            );
+        let result = self
+            .start_checked(singbox_path, &cfg_path, payload, port)
+            .await;
+        if result.is_err() {
             let _ = std::fs::remove_file(&cfg_path);
+        }
+        result
+    }
+
+    async fn stage(&self, message: String) {
+        let mut guard = self.inner.lock().await;
+        if guard.state == TunnelState::Connecting {
+            guard.message = Some(message);
+        }
+    }
+
+    async fn start_checked(
+        self: &Arc<Self>,
+        singbox_path: &Path,
+        cfg_path: &Path,
+        payload: &TunnelStartPayload,
+        port: u16,
+    ) -> Result<u16, String> {
+        self.stage("Проверяем конфигурацию sing-box…".into()).await;
+        let mut check = Command::new(singbox_path);
+        check
+            .arg("check")
+            .arg("-c")
+            .arg(cfg_path)
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        check.creation_flags(CREATE_NO_WINDOW);
+        let output = tokio::time::timeout(Duration::from_secs(8), check.output())
+            .await
+            .map_err(|_| "Проверка конфигурации sing-box не завершилась за 8 с.")?
+            .map_err(|e| format!("Не удалось проверить конфигурацию sing-box: {e}"))?;
+        let secrets = payload.secret.secret_values();
+        if !output.status.success() {
+            let err = sanitize_log(&String::from_utf8_lossy(&output.stderr), &secrets);
             return Err(format!("Конфигурация sing-box отклонена: {err}"));
         }
 
-        let mut cmd = Command::new(singbox_path);
-        cmd.arg("run")
-            .arg("-c")
-            .arg(&cfg_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        {
+        let mut diagnostics = Vec::new();
+        for attempt in 1..=2 {
+            self.stage(format!("Запускаем TUN · попытка {attempt} из 2"))
+                .await;
+            let mut cmd = Command::new(singbox_path);
+            cmd.arg("run")
+                .arg("-c")
+                .arg(cfg_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            #[cfg(windows)]
             cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            let _ = std::fs::remove_file(&cfg_path);
-            format!("Не удалось запустить процесс sing-box: {e}")
-        })?;
-
-        let secrets = payload.secret.secret_values();
-        if let Some(stdout) = child.stdout.take() {
-            let ctrl = Arc::clone(self);
-            let sec = secrets.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    ctrl.push_log(line, &sec).await;
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить sing-box: {e}"))?;
+            let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+            let mut readers = Vec::new();
+            let streams: Vec<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = vec![
+                Box::new(child.stdout.take().unwrap()),
+                Box::new(child.stderr.take().unwrap()),
+            ];
+            for stream in streams {
+                let ctrl = Arc::clone(self);
+                let sec = secrets.clone();
+                let tail = Arc::downgrade(&tail);
+                readers.push(tokio::spawn(async move {
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        ctrl.push_log(line.clone(), &sec).await;
+                        if let Some(tail) = tail.upgrade() {
+                            let clean = sanitize_log(&line, &sec);
+                            let mut recent = tail.lock().await;
+                            if recent.len() == 4 {
+                                recent.pop_front();
+                            }
+                            recent.push_back(clean.chars().take(360).collect());
+                        }
+                    }
+                }));
+            }
+            let started = tokio::time::Instant::now();
+            let deadline = started + TUN_START_TIMEOUT;
+            let mut last_second = None;
+            let failure = loop {
+                if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    break Some(format!(
+                        "sing-box завершился ({status}). Проверьте права службы и другие VPN."
+                    ));
                 }
-            });
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let ctrl = Arc::clone(self);
-            let sec = secrets.clone();
-            tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    ctrl.push_log(line, &sec).await;
+                let elapsed = started.elapsed().as_secs();
+                if last_second != Some(elapsed) {
+                    self.stage(format!(
+                        "Ожидаем готовности TUN · попытка {attempt} из 2 · {elapsed} из 15 с"
+                    ))
+                    .await;
+                    last_second = Some(elapsed);
                 }
-            });
+                if tokio::time::Instant::now() >= deadline {
+                    break None;
+                }
+                if matches!(
+                    tokio::time::timeout_at(deadline, TcpStream::connect(("127.0.0.1", port)))
+                        .await,
+                    Ok(Ok(_))
+                ) {
+                    let mut guard = self.inner.lock().await;
+                    guard.child = Some(child);
+                    guard.runtime_config_path = Some(cfg_path.to_owned());
+                    guard.stopping_intentional = false;
+                    return Ok(port);
+                }
+                sleep(Duration::from_millis(50)).await;
+            };
+            if failure.is_none() {
+                tokio::time::timeout(Duration::from_secs(2), child.kill())
+                    .await
+                    .map_err(|_| "Не удалось остановить зависший процесс sing-box за 2 с.")?
+                    .map_err(|e| format!("Не удалось остановить sing-box: {e}"))?;
+            }
+            for reader in readers {
+                let _ = tokio::time::timeout(Duration::from_millis(250), reader).await;
+            }
+            let lines = tail.lock().await;
+            let details = if lines.is_empty() {
+                "sing-box не записал сообщений.".into()
+            } else {
+                lines.iter().cloned().collect::<Vec<_>>().join("\n")
+            };
+            diagnostics.push(format!("Попытка {attempt}\n{details}"));
+            if let Some(reason) = failure {
+                return Err(format!("{reason}\n{}", diagnostics.join("\n")));
+            }
+            if attempt == 1 {
+                let msg = "TUN не ответил за 15 с. Повторяем запуск…";
+                self.push_log(msg.into(), &[]).await;
+                self.stage(msg.into()).await;
+                sleep(Duration::from_secs(1)).await;
+            }
         }
-
-        // Wait up to 3.5s for watchdog localhost port to open
-        let deadline = Instant::now() + Duration::from_millis(3500);
-        loop {
-            if let Ok(Some(exit_status)) = child.try_wait() {
-                let _ = std::fs::remove_file(&cfg_path);
-                let recent = self.get_logs(5).await.join(" | ");
-                return Err(format!(
-                    "sing-box аварийно завершился ({exit_status}). Проверьте права службы или конфликт VPN. {recent}"
-                ));
-            }
-            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = std::fs::remove_file(&cfg_path);
-                return Err("Таймаут запуска виртуального интерфейса TUN (3.5 сек).".into());
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-
-        let mut guard = self.inner.lock().await;
-        guard.child = Some(child);
-        guard.runtime_config_path = Some(cfg_path);
-        guard.stopping_intentional = false;
-        Ok(port)
+        Err(format!("Таймаут запуска TUN. Обе попытки по 15 с завершились без ответа. Проверьте права службы и другие VPN.\n{}", diagnostics.join("\n")))
     }
 
     /// Called periodically by the watchdog loop to auto-restart crashed sing-box children (<500ms).
@@ -462,6 +543,9 @@ impl TunnelController {
     /// Softly restarts the sing-box process after sustained probe failures to recover
     /// from laptop sleep/wake or Wi-Fi interface switches (Edge Case #8).
     pub async fn bounce_active_tunnel_for_network_recovery(self: &Arc<Self>) {
+        let Ok(_operation) = self.lifecycle.try_lock() else {
+            return;
+        };
         let (payload, soft_bypass) = {
             let guard = self.inner.lock().await;
             let Some(p) = guard.active_payload.clone() else {
@@ -528,4 +612,106 @@ pub fn resolve_singbox_binary() -> Option<PathBuf> {
             .join(bin_name),
     );
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(all(test, unix))]
+mod startup_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new(script: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ibr-start-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            let exe = dir.join("fake-core");
+            std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            Self(dir)
+        }
+
+        async fn start(&self, ctrl: &Arc<TunnelController>, port: u16) -> Result<u16, String> {
+            let payload = serde_json::from_value(serde_json::json!({
+                "profile":{"id":"fixture","name":"Test","protocol":"http","host":"127.0.0.1","port":8080},
+                "secret":{"password":"test-secret"}, "selected_apps":[], "extra_process_names":[],
+                "extra_path_regexes":[], "kill_switch":true
+            })).unwrap();
+            ctrl.inner.lock().await.state = TunnelState::Connecting;
+            ctrl.start_checked(
+                &self.0.join("fake-core"),
+                &self.0.join("test.json"),
+                &payload,
+                port,
+            )
+            .await
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const STALL: &str = r#"
+        [ "$1" = check ] && exit 0
+        echo "waiting test-secret" >&2
+        exec sleep 60
+    "#;
+
+    #[tokio::test]
+    async fn timeout_retries_once_and_redacts_both_attempts() {
+        let fixture = Fixture::new(STALL);
+        let ctrl = TunnelController::new(true);
+        let started = Instant::now();
+        let error = fixture
+            .start(&ctrl, find_free_local_port().unwrap())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_secs(30));
+        assert_eq!(error.matches("waiting ***").count(), 2);
+        assert!(!error.contains("test-secret"));
+        assert!(ctrl.inner.lock().await.child.is_none());
+    }
+
+    #[tokio::test]
+    async fn second_attempt_can_succeed() {
+        let fixture = Fixture::new(STALL);
+        let ctrl = TunnelController::new(true);
+        let port = find_free_local_port().unwrap();
+        let monitor = async {
+            loop {
+                let msg = ctrl.get_status().await.message.unwrap_or_default();
+                if msg.contains("попытка 2") {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+            TcpListener::bind(("127.0.0.1", port)).unwrap()
+        };
+        let (result, _listener) = tokio::join!(
+            fixture.start(&ctrl, port),
+            tokio::time::timeout(Duration::from_secs(25), monitor)
+        );
+        assert_eq!(result.unwrap(), port);
+        ctrl.stop_tunnel().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_config_and_early_exit_are_not_retried() {
+        for script in [
+            "echo test-secret >&2; exit 1",
+            "[ \"$1\" = check ] && exit 0; echo test-secret >&2; exit 2",
+        ] {
+            let fixture = Fixture::new(script);
+            let ctrl = TunnelController::new(true);
+            let error = fixture
+                .start(&ctrl, find_free_local_port().unwrap())
+                .await
+                .unwrap_err();
+            assert!(error.contains("***"));
+            assert!(!error.contains("test-secret"));
+            assert!(!error.contains("Попытка 2"));
+        }
+    }
 }

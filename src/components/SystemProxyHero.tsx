@@ -18,8 +18,9 @@ export function SystemProxyHero() {
   const setGuideOpen = useAppStore((s) => s.setGuideOpen);
 
   const activeProfile = config.profiles.find((p) => p.id === config.active_profile_id) ?? null;
-  const isActive = tunnelStatus.state === "active";
-  const isDegraded = tunnelStatus.state === "degraded";
+  const isActive = !tunnelStatus.active_apps_count && tunnelStatus.state === "active";
+  const isDegraded = !tunnelStatus.active_apps_count && tunnelStatus.state === "degraded";
+  const launching = useAppStore(s => s.launchingAppId);
   const isBusy =
     isTogglingTunnel ||
     isInstallingService ||
@@ -150,7 +151,7 @@ export function SystemProxyHero() {
         <button
           type="button"
           onClick={toggleTunnel}
-          disabled={isBusy}
+          disabled={isBusy || Boolean(launching)}
           className={`hero-card w-full p-5 text-left flex items-center gap-4 cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
             isActive || isDegraded ? "hero-card--active" : ""
           }`}
@@ -175,7 +176,9 @@ export function SystemProxyHero() {
           {/* Copy */}
           <div className="flex-1 min-w-0">
             <div className="text-[19px] leading-tight tracking-[-0.35px] text-[#F2F1EE]">
-              {isBusy ? (
+              {tunnelStatus.state === "connecting" ? (
+                <strong>Подключаем TUN…</strong>
+              ) : isBusy ? (
                 <>
                   <span className="font-light">Переключаем </span>
                   <strong className="font-extrabold">прокси...</strong>
@@ -197,8 +200,12 @@ export function SystemProxyHero() {
                 </>
               )}
             </div>
-            <p className="mt-1.5 text-[12px] leading-snug text-[var(--mute)]">
-              {isActive
+            <p role="status" className="mt-1.5 text-[12px] leading-snug text-[var(--mute)]">
+              {tunnelStatus.state === "connecting"
+                ? tunnelStatus.message ?? "Запускаем сетевую службу…"
+                : isInstallingService ? "Устанавливаем фоновую службу…"
+                : isTogglingTunnel ? (isActive || isDegraded ? "Останавливаем туннель…" : "Проверяем фоновую службу…")
+                : isActive
                 ? "Весь интернет компьютера работает через прокси · нажмите, чтобы выключить"
                 : isDegraded
                   ? tunnelStatus.message ?? "Связь с прокси пропала - трафик защищён от утечки IP"

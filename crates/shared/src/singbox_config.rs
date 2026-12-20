@@ -432,6 +432,12 @@ pub fn build_tun_config(
         }),
     ];
 
+    // Preserve the Mac's DNS resolver for unselected processes. In particular,
+    // never hand fake addresses to applications using the direct route.
+    let selective_mac = cfg!(target_os = "macos") && !payload.system_wide;
+    if selective_mac {
+        route_rules.retain(|r| !matches!(r["action"].as_str(), Some("sniff" | "hijack-dns")));
+    }
     let effective_udp = payload.profile.udp_supported
         && !matches!(
             payload.profile.protocol,
@@ -500,6 +506,10 @@ pub fn build_tun_config(
         tun_inbound.insert("interface_name".to_string(), json!("ibr-tun"));
     }
     tun_inbound.insert("address".to_string(), json!(["172.19.0.1/30"]));
+    if selective_mac {
+        tun_inbound.insert("dns_mode".into(), json!("disabled"));
+        tun_inbound.insert("address".into(), json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"]));
+    }
     tun_inbound.insert("mtu".to_string(), json!(1400));
     tun_inbound.insert("auto_route".to_string(), json!(true));
     tun_inbound.insert("strict_route".to_string(), json!(false));
@@ -734,6 +744,28 @@ mod tests {
         for (profile, secret) in sample_profiles() {
             let cfg = build_ephemeral_probe_config(&profile, &secret, 54321);
             run_singbox_check(&format!("probe-{}", profile.id), &cfg);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_selective_tunnel_preserves_default_route_and_dns() {
+        let (profile, secret) = sample_profiles().remove(0);
+        let pattern = r"^/Applications/ChatGPT\.app/Contents/";
+        let payload = TunnelStartPayload {
+            profile, secret, system_wide: false, selected_apps: vec![],
+            extra_process_names: vec![], extra_path_regexes: vec![pattern.into()], kill_switch: true,
+        };
+        for bypass in [false, true] {
+            let cfg = build_tun_config(&payload, 54325, bypass);
+            assert_eq!(cfg["route"]["final"], "direct");
+            let rules = cfg["route"]["rules"].as_array().unwrap();
+            assert!(rules.iter().all(|r| r["action"] != "hijack-dns"));
+            assert!(rules.iter().any(|r| r["process_path_regex"][0] == pattern && r["outbound"] == "proxy-out"));
+            assert!(rules.iter().any(|r| r["process_path_regex"][0] == pattern && r["ip_version"] == 6 && r["action"] == "reject"));
+            assert_eq!(cfg["inbounds"][0]["address"].as_array().unwrap().len(), 2);
+            assert_eq!(cfg["inbounds"][0]["dns_mode"], "disabled");
+            run_singbox_check("mac-selective", &cfg);
         }
     }
 

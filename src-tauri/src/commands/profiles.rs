@@ -18,6 +18,7 @@ pub struct AppState {
     pub tunnel_status: RwLock<TunnelStatusPayload>,
     pub scanned_apps_cache: RwLock<Vec<ScannedApp>>,
     pub gateway: LocalGateway,
+    pub app_routes: tokio::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl AppState {
@@ -28,6 +29,7 @@ impl AppState {
             tunnel_status: RwLock::new(TunnelStatusPayload::default()),
             scanned_apps_cache: RwLock::new(Vec::new()),
             gateway: LocalGateway::default(),
+            app_routes: Default::default(),
         }
     }
 }

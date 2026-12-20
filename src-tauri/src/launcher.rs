@@ -240,14 +240,9 @@ impl LocalGateway {
         Ok(port)
     }
 
-    pub async fn launch_app_item(
-        &self,
-        item: &VibeAppItem,
-        profile: &ProxyProfile,
-        secret: &ProfileSecret,
-        system_proxy_active: bool,
-        force_restart: bool,
-    ) -> Result<LaunchAppResponse, String> {
+    pub async fn check_restart(
+        &self, item: &VibeAppItem, system_proxy_active: bool, force_restart: bool,
+    ) -> Result<Option<LaunchAppResponse>, String> {
         if !item.installed {
             return Err(format!("{} не установлен на компьютере.", item.name));
         }
@@ -261,20 +256,29 @@ impl LocalGateway {
                 };
                 if !system_proxy_active && !launched_by_us && is_process_running(proc_name) {
                     if !force_restart {
-                        return Ok(LaunchAppResponse::AlreadyRunning {
+                        return Ok(Some(LaunchAppResponse::AlreadyRunning {
                             app_id: item.id.clone(),
                             app_name: item.name.clone(),
                             message: format!(
                                 "{} уже открыт напрямую без прокси. Перезапустить через прокси?",
                                 item.name
                             ),
-                        });
+                        }));
                     }
                     terminate_process_gracefully(proc_name).await;
                 }
             }
         }
 
+        Ok(None)
+    }
+
+    pub async fn launch_app_item(
+        &self,
+        item: &VibeAppItem,
+        profile: &ProxyProfile,
+        secret: &ProfileSecret,
+    ) -> Result<LaunchAppResponse, String> {
         let port = self.ensure_running(profile, secret).await?;
         let envs = build_proxy_env_vars(port);
 

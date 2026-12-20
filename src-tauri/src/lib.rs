@@ -71,6 +71,7 @@ pub fn run() {
                 let connect_handle = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = connect_handle.state::<AppState>();
+                    let _guard = st.app_routes.lock().await;
                     let status = ipc_client::query_status_or_missing().await;
                     if status.state == TunnelState::Disconnected {
                         let cfg = st.config.read().await.clone();
@@ -103,7 +104,7 @@ pub fn run() {
                         if prev_state == Some(TunnelState::Active)
                             && current.state == TunnelState::Degraded
                         {
-                            let body = if cfg.settings.kill_switch {
+                            let body = if cfg.settings.kill_switch || current.active_apps_count > 0 {
                                 "Прокси перестал отвечать. Трафик выбранных программ заблокирован (Kill-Switch), переподключаемся..."
                             } else {
                                 "Прокси перестал отвечать. Временно включён прямой режим, ожидаем восстановления..."
@@ -163,6 +164,7 @@ pub fn run() {
             stop_tunnel,
             get_diagnostic_logs,
             check_for_updates,
+            updater_check::download_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running IBR Proxy");
