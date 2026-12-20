@@ -1,4 +1,12 @@
 #[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct MsixAppEntry {
+    pub display_name: String,
+    pub real_exe_path: std::path::PathBuf,
+    pub launch_alias_path: Option<std::path::PathBuf>,
+}
+
+#[cfg(windows)]
 pub fn scan_windows_apps() -> Vec<super::ScannedApp> {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
@@ -99,6 +107,14 @@ pub fn scan_windows_apps() -> Vec<super::ScannedApp> {
         }
     }
 
+    // 3. Scan MSIX / Microsoft Store packages (HKCU AppModel Repository)
+    for msix in scan_msix_apps() {
+        let key = msix.real_exe_path.to_string_lossy().to_ascii_lowercase();
+        by_exe
+            .entry(key)
+            .or_insert((msix.display_name, msix.real_exe_path));
+    }
+
     // Deduplicate by process_name when pointing to same app, extract/cache PNG icons
     let mut apps: Vec<ScannedApp> = by_exe
         .into_values()
@@ -140,6 +156,309 @@ pub fn scan_windows_apps() -> Vec<super::ScannedApp> {
     }
 
     apps
+}
+
+#[cfg(windows)]
+pub fn scan_msix_apps() -> Vec<MsixAppEntry> {
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+
+    let root = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(packages) = root.open_subkey_with_flags(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages",
+        KEY_READ,
+    ) else {
+        return Vec::new();
+    };
+
+    let alias_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .map(|p| p.join("Microsoft").join("WindowsApps"));
+
+    let mut pkg_names: Vec<String> = packages.enum_keys().flatten().collect();
+    // Visit newer versions first so deduplication prefers the latest installed build
+    pkg_names.sort_by(|a, b| b.cmp(a));
+
+    let mut entries = Vec::new();
+    let mut seen_exes: HashSet<String> = HashSet::new();
+
+    for pkg_name in pkg_names {
+        let pkg_lower = pkg_name.to_ascii_lowercase();
+        if pkg_lower.starts_with("microsoft.")
+            || pkg_lower.starts_with("microsoftwindows.")
+            || pkg_lower.starts_with("windows.")
+            || pkg_lower.contains("primaryruntime")
+            || pkg_lower.contains("vclibs")
+            || pkg_lower.contains("net.native")
+        {
+            continue;
+        }
+
+        let Ok(pkg_key) = packages.open_subkey_with_flags(&pkg_name, KEY_READ) else {
+            continue;
+        };
+        let root_folder: String = pkg_key.get_value("PackageRootFolder").unwrap_or_default();
+        if root_folder.trim().is_empty() {
+            continue;
+        }
+        let root_path = Path::new(root_folder.trim());
+        if !root_path.is_dir() {
+            continue;
+        }
+
+        let reg_display_name: String = pkg_key.get_value("DisplayName").unwrap_or_default();
+        let Ok(manifest_xml) = std::fs::read_to_string(root_path.join("AppxManifest.xml")) else {
+            continue;
+        };
+
+        for entry in parse_appx_manifest_apps(
+            &manifest_xml,
+            root_path,
+            &reg_display_name,
+            alias_dir.as_deref(),
+        ) {
+            let key = entry.real_exe_path.to_string_lossy().to_ascii_lowercase();
+            if seen_exes.insert(key) {
+                entries.push(entry);
+            }
+        }
+    }
+
+    entries
+}
+
+#[cfg(windows)]
+fn is_usable_display_name(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && !t.to_ascii_lowercase().starts_with("ms-resource:")
+        && !t.starts_with("@{")
+}
+
+#[cfg(windows)]
+fn unescape_xml_entities(raw: &str) -> String {
+    raw.trim()
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+#[cfg(windows)]
+fn normalize_rel_exe(raw: &str) -> String {
+    raw.trim()
+        .replace('/', "\\")
+        .trim_start_matches('\\')
+        .to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn extract_xml_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let needle = format!("{attr_name}=\"");
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = tag[search_from..].find(&needle) {
+        let pos = search_from + rel_pos;
+        let boundary_ok = pos == 0 || matches!(bytes[pos - 1], b' ' | b'\t' | b'\r' | b'\n' | b':');
+        let val_start = pos + needle.len();
+        if boundary_ok {
+            if let Some(val_end_rel) = tag[val_start..].find('"') {
+                return Some(&tag[val_start..val_start + val_end_rel]);
+            }
+        }
+        search_from = val_start;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn extract_xml_tag_text<'a>(xml: &'a str, tag_name: &str) -> Option<&'a str> {
+    let open = format!("<{tag_name}>");
+    let close = format!("</{tag_name}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    Some(xml[start..start + end].trim())
+}
+
+#[cfg(windows)]
+fn find_opening_tag_by_local_name<'a>(xml: &'a str, local_name: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = xml.as_bytes();
+    let mut search_from = from;
+    while let Some(rel) = xml[search_from..].find(local_name) {
+        let name_start = search_from + rel;
+        let name_end = name_start + local_name.len();
+        let next_ok = name_end < bytes.len()
+            && matches!(bytes[name_end], b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/');
+        let prev_ok = name_start > from && matches!(bytes[name_start - 1], b'<' | b':');
+        if next_ok && prev_ok {
+            let mut tag_start = name_start;
+            while tag_start > from && bytes[tag_start - 1] != b'<' {
+                let ch = bytes[tag_start - 1];
+                if ch.is_ascii_alphanumeric() || ch == b':' || ch == b'_' || ch == b'-' {
+                    tag_start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if tag_start > 0 && bytes[tag_start - 1] == b'<' {
+                let open_pos = tag_start - 1;
+                if let Some(gt_rel) = xml[name_end..].find('>') {
+                    return Some((open_pos, name_end + gt_rel + 1));
+                }
+            }
+        }
+        search_from = name_end;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn extract_matching_execution_alias(
+    app_inner: &str,
+    app_exe_rel: &str,
+    alias_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let alias_root = alias_dir?;
+    let app_exe_norm = normalize_rel_exe(app_exe_rel);
+    let mut cursor = 0usize;
+
+    while let Some((ext_open_start, ext_open_end)) =
+        find_opening_tag_by_local_name(app_inner, "Extension", cursor)
+    {
+        let ext_open_tag = &app_inner[ext_open_start..ext_open_end];
+        cursor = ext_open_end;
+
+        let is_alias_ext = extract_xml_attr(ext_open_tag, "Category")
+            .map(|c| c.eq_ignore_ascii_case("windows.appExecutionAlias"))
+            .unwrap_or(false);
+        if !is_alias_ext {
+            continue;
+        }
+
+        if let Some(ext_exe) = extract_xml_attr(ext_open_tag, "Executable") {
+            if normalize_rel_exe(ext_exe) != app_exe_norm {
+                continue;
+            }
+        }
+
+        // Scope search to this Extension element's closing tag
+        let ext_body = match app_inner[ext_open_end..].find("Extension>") {
+            Some(rel_end) => &app_inner[ext_open_end..ext_open_end + rel_end],
+            None => &app_inner[ext_open_end..],
+        };
+
+        let mut alias_cursor = 0usize;
+        while let Some((al_start, al_end)) =
+            find_opening_tag_by_local_name(ext_body, "ExecutionAlias", alias_cursor)
+        {
+            let alias_tag = &ext_body[al_start..al_end];
+            alias_cursor = al_end;
+            if let Some(alias_name) = extract_xml_attr(alias_tag, "Alias") {
+                let trimmed = alias_name.trim();
+                if !trimmed.is_empty() {
+                    let candidate = alias_root.join(trimmed);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn parse_appx_manifest_apps(
+    manifest_xml: &str,
+    root_folder: &std::path::Path,
+    reg_display_name: &str,
+    alias_dir: Option<&std::path::Path>,
+) -> Vec<MsixAppEntry> {
+    if manifest_xml.contains("<Framework>true</Framework>") {
+        return Vec::new();
+    }
+
+    let pkg_display = manifest_xml
+        .find("<Properties>")
+        .and_then(|start| {
+            let end = manifest_xml[start..].find("</Properties>")?;
+            extract_xml_tag_text(&manifest_xml[start..start + end], "DisplayName")
+        })
+        .unwrap_or("");
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some((open_start, open_end)) =
+        find_opening_tag_by_local_name(manifest_xml, "Application", cursor)
+    {
+        let open_tag = &manifest_xml[open_start..open_end];
+        let self_closing = open_tag.trim_end().ends_with("/>");
+        let (inner, next_cursor) = if self_closing {
+            ("", open_end)
+        } else if let Some(close_rel) = manifest_xml[open_end..].find("</Application>") {
+            (
+                &manifest_xml[open_end..open_end + close_rel],
+                open_end + close_rel + "</Application>".len(),
+            )
+        } else {
+            break;
+        };
+        cursor = next_cursor;
+
+        // Skip secondary launch entries with fixed parameters (e.g. uap10:Parameters="--open-skydive")
+        if extract_xml_attr(open_tag, "Parameters").is_some() {
+            continue;
+        }
+
+        let Some(app_exe_rel) = extract_xml_attr(open_tag, "Executable") else {
+            continue;
+        };
+
+        let mut vis_display: Option<&str> = None;
+        if let Some((v_start, v_end)) = find_opening_tag_by_local_name(inner, "VisualElements", 0) {
+            let vis_tag = &inner[v_start..v_end];
+            if extract_xml_attr(vis_tag, "AppListEntry")
+                .map(|v| v.eq_ignore_ascii_case("none"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            vis_display = extract_xml_attr(vis_tag, "DisplayName");
+        }
+
+        let real_exe_path = root_folder.join(app_exe_rel.trim().replace('/', "\\"));
+        if !is_valid_app_exe(&real_exe_path) {
+            continue;
+        }
+
+        let raw_name = vis_display
+            .filter(|s| is_usable_display_name(s))
+            .or_else(|| is_usable_display_name(pkg_display).then_some(pkg_display))
+            .or_else(|| is_usable_display_name(reg_display_name).then_some(reg_display_name))
+            .or_else(|| real_exe_path.file_stem().and_then(|s| s.to_str()))
+            .unwrap_or("");
+        let display_name = unescape_xml_entities(raw_name);
+        if display_name.is_empty() || is_excluded_name(&display_name) {
+            continue;
+        }
+
+        let launch_alias_path =
+            extract_matching_execution_alias(inner, app_exe_rel, alias_dir);
+
+        out.push(MsixAppEntry {
+            display_name,
+            real_exe_path,
+            launch_alias_path,
+        });
+    }
+
+    out
 }
 
 #[cfg(windows)]
@@ -441,5 +760,75 @@ mod tests {
             with_icons >= 1,
             "expected at least 1 app with extracted PNG icon"
         );
+    }
+
+    #[test]
+    fn parses_openai_msix_manifest_and_skips_auxiliary_entries() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ibr-msix-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let app_dir = tmp.join("app");
+        let skydive_dir = app_dir.join("resources").join("skydive");
+        let alias_dir = tmp.join("aliases");
+        std::fs::create_dir_all(&skydive_dir).unwrap();
+        std::fs::create_dir_all(&alias_dir).unwrap();
+
+        std::fs::write(app_dir.join("ChatGPT.exe"), b"MZ").unwrap();
+        std::fs::write(skydive_dir.join("Skydive.exe"), b"MZ").unwrap();
+        std::fs::write(app_dir.join("resources").join("codex-command-runner.exe"), b"MZ").unwrap();
+        std::fs::write(alias_dir.join("chatgpt-desktop.exe"), b"").unwrap();
+        std::fs::write(alias_dir.join("openai-skydive-taskbar.exe"), b"").unwrap();
+
+        let manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package>
+  <Properties>
+    <DisplayName>ChatGPT</DisplayName>
+  </Properties>
+  <Applications>
+    <Application Id="App" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="ChatGPT" Description="ChatGPT" />
+      <Extensions>
+        <uap3:Extension Category="windows.appExecutionAlias">
+          <uap3:AppExecutionAlias>
+            <desktop:ExecutionAlias Alias="chatgpt-desktop.exe" />
+          </uap3:AppExecutionAlias>
+        </uap3:Extension>
+      </Extensions>
+    </Application>
+    <Application Id="Skydive" Executable="app/ChatGPT.exe" EntryPoint="Windows.FullTrustApplication" uap10:Parameters="--open-skydive">
+      <uap:VisualElements DisplayName="Skydive" />
+      <Extensions>
+        <uap5:Extension Category="windows.appExecutionAlias" Executable="app/resources/skydive/Skydive.exe">
+          <uap5:AppExecutionAlias>
+            <uap5:ExecutionAlias Alias="openai-skydive-taskbar.exe" />
+          </uap5:AppExecutionAlias>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+    <Application Id="CodexCoreCommandRunner" Executable="app/resources/codex-command-runner.exe">
+      <uap:VisualElements DisplayName="ChatGPT Core command runner" AppListEntry="none" />
+    </Application>
+  </Applications>
+</Package>"#;
+
+        let parsed = parse_appx_manifest_apps(manifest, &tmp, "ChatGPT", Some(&alias_dir));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].display_name, "ChatGPT");
+        assert!(parsed[0]
+            .real_exe_path
+            .to_string_lossy()
+            .ends_with(r"app\ChatGPT.exe"));
+        assert!(parsed[0]
+            .launch_alias_path
+            .as_ref()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("chatgpt-desktop.exe"));
+
+        let framework_manifest = "<Package><Properties><Framework>true</Framework></Properties></Package>";
+        assert!(parse_appx_manifest_apps(framework_manifest, &tmp, "", Some(&alias_dir)).is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

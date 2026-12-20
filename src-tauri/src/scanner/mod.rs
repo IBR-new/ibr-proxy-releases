@@ -24,6 +24,7 @@ const FORBIDDEN_WINDOWS_DIRS: &[&str] = &[
     "c:\\windows\\syswow64",
     "c:\\program files",
     "c:\\program files (x86)",
+    "c:\\program files\\windowsapps",
     "c:\\programdata",
     "c:\\",
 ];
@@ -236,5 +237,31 @@ mod tests {
         let mre = Regex::new(mac.install_dir_regex.as_deref().unwrap()).unwrap();
         assert!(mre.is_match("/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper"));
         assert!(!mre.is_match("/Applications/Safari.app/Contents/MacOS/Safari"));
+    }
+
+    #[test]
+    fn msix_package_folder_creates_package_scoped_regex() {
+        let chatgpt = build_selected_app(
+            "ChatGPT",
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe",
+            AppSource::Scanner,
+        );
+        assert_eq!(chatgpt.match_mode, MatchMode::DirAndExe);
+        assert_eq!(chatgpt.process_name, "ChatGPT.exe");
+        let re = Regex::new(chatgpt.install_dir_regex.as_deref().unwrap()).unwrap();
+        assert!(re.is_match(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\resources\codex.exe"
+        ));
+        assert!(!re.is_match(
+            r"C:\Program Files\WindowsApps\OtherVendor.App_1.0_x64__abcd\app\Other.exe"
+        ));
+
+        let direct_under_windowsapps = build_selected_app(
+            "Stub",
+            r"C:\Program Files\WindowsApps\Stub.exe",
+            AppSource::Manual,
+        );
+        assert_eq!(direct_under_windowsapps.match_mode, MatchMode::ExactExe);
+        assert!(direct_under_windowsapps.install_dir_regex.is_none());
     }
 }

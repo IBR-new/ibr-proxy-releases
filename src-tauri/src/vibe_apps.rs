@@ -88,8 +88,44 @@ fn extract_icon_for_path(_path: &Path) -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+fn find_in_msix<'a>(
+    msix_apps: &'a [crate::scanner::windows::MsixAppEntry],
+    exe_names: &[&str],
+    require_path_substr: Option<&str>,
+    exclude_path_substr: Option<&str>,
+) -> Option<&'a crate::scanner::windows::MsixAppEntry> {
+    for entry in msix_apps {
+        let path_lower = entry.real_exe_path.to_string_lossy().to_ascii_lowercase();
+        if let Some(req) = require_path_substr {
+            if !path_lower.contains(&req.to_ascii_lowercase()) {
+                continue;
+            }
+        }
+        if let Some(excl) = exclude_path_substr {
+            if path_lower.contains(&excl.to_ascii_lowercase()) {
+                continue;
+            }
+        }
+        let proc_lower = entry
+            .real_exe_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if exe_names
+            .iter()
+            .any(|name| proc_lower == name.to_ascii_lowercase())
+        {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 fn resolve_gui_target(
     scanned: &[ScannedApp],
+    #[cfg(windows)] msix_apps: &[crate::scanner::windows::MsixAppEntry],
     candidate_paths: &[PathBuf],
     exe_names: &[&str],
     require_path_substr: Option<&str>,
@@ -105,12 +141,44 @@ fn resolve_gui_target(
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_else(|| app.exe_path.clone())
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            {
+                // For MSIX apps, prefer AppExecutionAlias for launching so Windows grants
+                // MSIX package identity while forwarding proxy CLI flags and env vars,
+                // keeping the cached icon and real process_name from the package binary.
+                let exe_lower = app.exe_path.to_ascii_lowercase();
+                msix_apps
+                    .iter()
+                    .find(|m| m.real_exe_path.to_string_lossy().to_ascii_lowercase() == exe_lower)
+                    .and_then(|m| m.launch_alias_path.as_ref())
+                    .map(|alias| alias.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| app.exe_path.clone())
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 app.exe_path.clone()
             }
         };
         return (Some(target), Some(app.process_name.clone()), app.icon_data_url.clone());
+    }
+
+    // 1b. Windows MSIX fallback when scanned_apps is empty or uncached
+    #[cfg(windows)]
+    if let Some(msix) = find_in_msix(msix_apps, exe_names, require_path_substr, exclude_path_substr) {
+        let icon = extract_icon_for_path(&msix.real_exe_path);
+        let target = msix
+            .launch_alias_path
+            .as_ref()
+            .unwrap_or(&msix.real_exe_path)
+            .to_string_lossy()
+            .into_owned();
+        let proc_name = msix
+            .real_exe_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .map(String::from)
+            .or_else(|| exe_names.first().map(|s| (*s).to_string()));
+        return (Some(target), proc_name, icon);
     }
 
     #[cfg(target_os = "linux")]
@@ -252,6 +320,34 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
     let pf = env_path("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
     let pf86 =
         env_path("ProgramFiles(x86)").unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+    #[cfg(windows)]
+    let msix_apps = crate::scanner::windows::scan_msix_apps();
+    let resolve = |candidate_paths: &[PathBuf],
+                   exe_names: &[&str],
+                   require_path_substr: Option<&str>,
+                   exclude_path_substr: Option<&str>| {
+        #[cfg(windows)]
+        {
+            resolve_gui_target(
+                scanned_apps,
+                &msix_apps,
+                candidate_paths,
+                exe_names,
+                require_path_substr,
+                exclude_path_substr,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            resolve_gui_target(
+                scanned_apps,
+                candidate_paths,
+                exe_names,
+                require_path_substr,
+                exclude_path_substr,
+            )
+        }
+    };
 
     let mut items: Vec<VibeAppItem> = Vec::with_capacity(15);
 
@@ -270,7 +366,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
             }
         }
         let exe_names = if cfg!(windows) { &["Cursor.exe"][..] } else { &["Cursor"][..] };
-        let (target, proc_name, icon) = resolve_gui_target(scanned_apps, &paths, exe_names, None, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, None, None);
         items.push(VibeAppItem {
             id: "cursor".into(),
             name: "Cursor".into(),
@@ -301,7 +397,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
             }
         }
         let exe_names = if cfg!(windows) { &["Antigravity.exe"][..] } else { &["Antigravity"][..] };
-        let (target, proc_name, icon) = resolve_gui_target(scanned_apps, &paths, exe_names, None, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, None, None);
         items.push(VibeAppItem {
             id: "antigravity".into(),
             name: "Antigravity".into(),
@@ -332,7 +428,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
             }
         }
         let exe_names = if cfg!(windows) { &["Windsurf.exe"][..] } else { &["Windsurf"][..] };
-        let (target, proc_name, icon) = resolve_gui_target(scanned_apps, &paths, exe_names, None, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, None, None);
         items.push(VibeAppItem {
             id: "windsurf".into(),
             name: "Windsurf".into(),
@@ -364,7 +460,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
         }
         let exe_names = if cfg!(windows) { &["Code.exe"][..] } else { &["Electron", "Code"][..] };
         let req_sub = if cfg!(windows) { None } else { Some("Visual Studio Code.app") };
-        let (target, proc_name, icon) = resolve_gui_target(scanned_apps, &paths, exe_names, req_sub, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, req_sub, None);
         items.push(VibeAppItem {
             id: "vscode".into(),
             name: "VS Code".into(),
@@ -395,7 +491,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
             }
         }
         let exe_names = if cfg!(windows) { &["Trae.exe"][..] } else { &["Trae"][..] };
-        let (target, proc_name, icon) = resolve_gui_target(scanned_apps, &paths, exe_names, None, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, None, None);
         items.push(VibeAppItem {
             id: "trae".into(),
             name: "Trae".into(),
@@ -426,7 +522,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
             }
         }
         let exe_names = if cfg!(windows) { &["Zed.exe"][..] } else { &["zed", "Zed"][..] };
-        let (target, proc_name, icon) = resolve_gui_target(scanned_apps, &paths, exe_names, None, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, None, None);
         items.push(VibeAppItem {
             id: "zed".into(),
             name: "Zed".into(),
@@ -567,8 +663,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
         }
         let exe_names = if cfg!(windows) { &["claude.exe"][..] } else { &["Claude"][..] };
         let req_sub = if cfg!(windows) { Some("anthropic") } else { None };
-        let (target, proc_name, icon) =
-            resolve_gui_target(scanned_apps, &paths, exe_names, req_sub, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, req_sub, None);
         items.push(VibeAppItem {
             id: "claude_desktop".into(),
             name: "Claude Desktop".into(),
@@ -589,9 +684,11 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
         let mut paths = Vec::new();
         if cfg!(windows) {
             if let Some(la) = &local_app {
-                paths.push(la.join("Microsoft").join("WindowsApps").join("ChatGPT.exe"));
                 paths.push(la.join("Programs").join("ChatGPT").join("ChatGPT.exe"));
+                paths.push(la.join("Microsoft").join("WindowsApps").join("chatgpt-desktop.exe"));
+                paths.push(la.join("Microsoft").join("WindowsApps").join("ChatGPT.exe"));
             }
+            paths.push(pf.join("ChatGPT").join("ChatGPT.exe"));
         } else {
             paths.push(PathBuf::from("/Applications/ChatGPT.app"));
             if let Some(h) = &home {
@@ -599,7 +696,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
             }
         }
         let exe_names = if cfg!(windows) { &["ChatGPT.exe"][..] } else { &["ChatGPT"][..] };
-        let (target, proc_name, icon) = resolve_gui_target(scanned_apps, &paths, exe_names, None, None);
+        let (target, proc_name, icon) = resolve(&paths, exe_names, None, None);
         items.push(VibeAppItem {
             id: "chatgpt_desktop".into(),
             name: "ChatGPT".into(),
@@ -611,7 +708,11 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
             cli_command: None,
             process_name: proc_name,
             icon_data_url: icon,
-            launch_kind: LaunchKind::EnvGuiApp,
+            launch_kind: if cfg!(windows) {
+                LaunchKind::ElectronApp
+            } else {
+                LaunchKind::EnvGuiApp
+            },
         });
     }
 
@@ -691,7 +792,7 @@ pub fn detect_vibe_apps(scanned_apps: &[ScannedApp]) -> Vec<VibeAppItem> {
 
         let mut matched: Option<(&str, String, Option<String>)> = None;
         for (label, paths, procs) in browser_candidates {
-            let (target, _, icon) = resolve_gui_target(scanned_apps, &paths, &procs, None, None);
+            let (target, _, icon) = resolve(&paths, &procs, None, None);
             if let Some(t) = target {
                 matched = Some((label, t, icon));
                 break;
@@ -768,6 +869,96 @@ mod tests {
                     !seen_uninstalled,
                     "installed item '{}' appeared after uninstalled item",
                     item.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolves_chatgpt_desktop_from_scanned_app_with_process_name() {
+        let scanned = vec![ScannedApp {
+            id: "app-chatgpt".into(),
+            display_name: "ChatGPT".into(),
+            exe_path: if cfg!(windows) {
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.5372.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe".into()
+            } else {
+                "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT".into()
+            },
+            process_name: if cfg!(windows) {
+                "ChatGPT.exe".into()
+            } else {
+                "ChatGPT".into()
+            },
+            install_dir_regex: None,
+            match_mode: ibr_proxy_shared::models::MatchMode::DirAndExe,
+            icon_data_url: Some("data:image/png;base64,TESTICON".into()),
+        }];
+
+        let catalog = detect_vibe_apps(&scanned);
+        let chatgpt = catalog
+            .iter()
+            .find(|a| a.id == "chatgpt_desktop")
+            .expect("chatgpt_desktop item missing");
+        assert!(chatgpt.installed);
+        assert!(chatgpt.target_path.is_some());
+        assert_eq!(
+            chatgpt.process_name.as_deref(),
+            Some(if cfg!(windows) { "ChatGPT.exe" } else { "ChatGPT" })
+        );
+        assert_eq!(
+            chatgpt.icon_data_url.as_deref(),
+            Some("data:image/png;base64,TESTICON")
+        );
+        assert_eq!(
+            chatgpt.launch_kind,
+            if cfg!(windows) {
+                LaunchKind::ElectronApp
+            } else {
+                LaunchKind::EnvGuiApp
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_live_scan_detects_msix_chatgpt_when_installed() {
+        let scanned = crate::scanner::scan_installed_apps();
+        let catalog = detect_vibe_apps(&scanned);
+        let chatgpt = catalog
+            .iter()
+            .find(|a| a.id == "chatgpt_desktop")
+            .expect("chatgpt_desktop item missing");
+        eprintln!(
+            "live chatgpt_desktop: installed={}, target_path={:?}, process_name={:?}, has_icon={}, icon_len={}, launch_kind={:?}",
+            chatgpt.installed,
+            chatgpt.target_path,
+            chatgpt.process_name,
+            chatgpt.icon_data_url.is_some(),
+            chatgpt.icon_data_url.as_deref().map(str::len).unwrap_or(0),
+            chatgpt.launch_kind
+        );
+
+        let msix_chatgpt = crate::scanner::windows::scan_msix_apps()
+            .into_iter()
+            .find(|m| {
+                m.real_exe_path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .map(|f| f.eq_ignore_ascii_case("ChatGPT.exe"))
+                    .unwrap_or(false)
+            });
+        if let Some(msix) = msix_chatgpt {
+            assert!(chatgpt.installed, "MSIX ChatGPT found but not marked installed");
+            assert_eq!(chatgpt.process_name.as_deref(), Some("ChatGPT.exe"));
+            assert_eq!(chatgpt.launch_kind, LaunchKind::ElectronApp);
+            assert!(
+                chatgpt.icon_data_url.is_some(),
+                "expected extracted ChatGPT icon"
+            );
+            if let Some(alias) = msix.launch_alias_path {
+                assert_eq!(
+                    chatgpt.target_path.as_deref(),
+                    Some(alias.to_string_lossy().as_ref())
                 );
             }
         }
