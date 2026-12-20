@@ -99,7 +99,7 @@ const DEFAULT_GATEWAY: GatewayStatus = {
 
 export const useAppStore = create<AppStore>((set, get) => ({
   loaded: false,
-  appVersion: "0.1.4",
+  appVersion: "0.1.5",
   config: DEFAULT_CONFIG,
   tunnelStatus: {
     state: "service_missing",
@@ -153,7 +153,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const data = await invoke<BootstrapPayload>("get_app_bootstrap");
       set({
         loaded: true,
-        appVersion: data.app_version ?? "0.1.4",
+        appVersion: data.app_version ?? "0.1.5",
         config: data.config,
         tunnelStatus: data.tunnel_status,
         gatewayStatus: data.gateway_status ?? DEFAULT_GATEWAY,

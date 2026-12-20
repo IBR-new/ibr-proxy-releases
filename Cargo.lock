@@ -1842,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "ibr-proxy"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "ibr-proxy-service"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "ibr-proxy-shared",
@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "ibr-proxy-shared"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "regex",
