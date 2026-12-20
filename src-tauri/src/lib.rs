@@ -41,6 +41,7 @@ pub fn run() {
             Some(vec!["--minimized"]),
         ))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::load_initial())
         .setup(|app| {
             let handle = app.handle().clone();
@@ -164,7 +165,7 @@ pub fn run() {
             stop_tunnel,
             get_diagnostic_logs,
             check_for_updates,
-            updater_check::download_update,
+            updater_check::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running IBR Proxy");

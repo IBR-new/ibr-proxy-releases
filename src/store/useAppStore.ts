@@ -24,7 +24,7 @@ interface AppStore {
   singboxReady: boolean;
   downloadPercent: number | null;
   downloadMessage: string;
-  downloadUpdate: () => Promise<void>;
+  installUpdate: () => Promise<void>;
   checkingUpdate: boolean;
   updateResult: string | null;
   updateInfo: UpdateInfo | null;
@@ -111,7 +111,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   singboxReady: false,
   downloadPercent: null,
   downloadMessage: "",
-  downloadUpdate: async () => {
+  installUpdate: async () => {
     const { updateInfo, downloadPercent, checkingUpdate } = get();
     if (!updateInfo || downloadPercent !== null || checkingUpdate) return;
     set({ downloadPercent: 0, downloadMessage: "" });
@@ -120,12 +120,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (get().downloadPercent !== null) set({ downloadPercent: percent });
     };
     try {
-      const path = await invoke<string>("download_update", { version: updateInfo.latest_version, progress });
-      set({ downloadMessage: `SHA-256 проверен. Откройте установщик ${path}` });
+      await invoke<void>("install_update", { version: updateInfo.latest_version, progress });
+      set({ downloadPercent: 103 });
     } catch (error) {
-      set({ downloadMessage: `Не удалось скачать. ${String(error)}` });
-    } finally {
-      set({ downloadPercent: null });
+      set({ downloadMessage: String(error), downloadPercent: null });
+      void get().pollTunnelStatus();
     }
   },
   checkingUpdate: false,

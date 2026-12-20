@@ -1,6 +1,8 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use tauri::Manager;
+use tauri_plugin_updater::UpdaterExt;
 
 const RELEASES_API_URL: &str =
     "https://api.github.com/repos/IBR-new/ibr-proxy-releases/releases/latest";
@@ -16,7 +18,7 @@ pub struct UpdateInfo {
 struct GithubRelease {
     tag_name: String,
     html_url: String,
-    assets: Vec<Asset>,
+    assets: Vec<serde_json::Value>,
 }
 
 pub fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
@@ -41,6 +43,11 @@ pub async fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
     let release = latest_release().await?;
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     if is_newer_version(&current_version, &release.tag_name) {
+        if !release.assets.iter().any(|a| a["name"] == "latest.json") {
+            return Err(
+                "Подписанное обновление ещё не опубликовано. Повторите проверку позже.".into(),
+            );
+        }
         Ok(Some(UpdateInfo {
             current_version,
             latest_version: release.tag_name.trim_start_matches(['v', 'V']).to_string(),
@@ -54,17 +61,6 @@ pub async fn check_for_updates() -> Result<Option<UpdateInfo>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn installer_is_bound_to_version_and_platform() {
-        assert!(installer_name("../0.1.2").is_err());
-        assert!(installer_name("0.1.2/other").is_err());
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        assert_eq!(
-            installer_name("0.1.2").unwrap(),
-            "IBR.Proxy_0.1.2_aarch64.dmg"
-        );
-    }
 
     #[test]
     fn compares_semver_versions_correctly() {
@@ -112,139 +108,111 @@ async fn latest_release() -> Result<GithubRelease, String> {
     Ok(release)
 }
 
-#[derive(Debug, Deserialize)]
-struct Asset {
-    name: String,
-    size: u64,
-    digest: Option<String>,
-}
+static INSTALL_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn installer_name(version: &str) -> Result<String, String> {
-    if parse_semver(version).is_none() || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+fn expected_url(version: &str) -> Result<String, String> {
+    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || !is_newer_version(env!("CARGO_PKG_VERSION"), version)
     {
-        return Err("Неверный номер версии".into());
+        return Err("Версия обновления не подходит.".into());
     }
     let suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "aarch64.dmg",
-        ("macos", "x86_64") => "x64.dmg",
+        ("macos", "aarch64") => "aarch64.app.tar.gz",
+        ("macos", "x86_64") => "x64.app.tar.gz",
         ("windows", "x86_64") => "x64-setup.exe",
-        _ => return Err("Для этой платформы нет установщика".into()),
+        _ => return Err("Для этой платформы автоустановка недоступна.".into()),
     };
-    Ok(format!("IBR.Proxy_{version}_{suffix}"))
+    Ok(format!("https://github.com/IBR-new/ibr-proxy-releases/releases/download/v{version}/IBR.Proxy_{version}_{suffix}"))
 }
 
 #[tauri::command]
-pub async fn download_update(
+pub async fn install_update(
+    app: tauri::AppHandle,
     version: String,
     progress: tauri::ipc::Channel<u32>,
-) -> Result<String, String> {
-    let release = latest_release().await?;
-    if !is_newer_version(env!("CARGO_PKG_VERSION"), &version)
-        || release.tag_name != format!("v{version}")
-    {
-        return Err("Релиз изменился. Повторите проверку обновлений.".into());
-    }
-    let dirs = directories::UserDirs::new().ok_or("Нет доступа к папке пользователя")?;
-    let dir = dirs.download_dir().ok_or("Папка загрузок не найдена")?;
-    let path = fetch_installer(release, &version, dir, |n| {
-        let _ = progress.send(n);
-    })
-    .await?;
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(&path)
-        .spawn();
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer.exe")
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
-    Ok(path.display().to_string())
-}
+) -> Result<(), String> {
+    use crate::commands::profiles::AppState;
+    use ibr_proxy_shared::ipc::{ServiceRequest, ServiceResponse};
+    use ibr_proxy_shared::models::TunnelState;
 
-async fn fetch_installer(
-    release: GithubRelease,
-    version: &str,
-    dir: &std::path::Path,
-    progress: impl Fn(u32),
-) -> Result<std::path::PathBuf, String> {
-    use sha2::{Digest, Sha256};
-    use tokio::io::AsyncWriteExt;
-    let name = installer_name(version)?;
-    let asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == name)
-        .ok_or("Установщик ещё не опубликован")?;
-    let digest = asset
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .ok_or("GitHub не вернул SHA-256")?;
-    if asset.size == 0 || asset.size > 512 * 1024 * 1024 {
-        return Err("Некорректный размер установщика".into());
+    let _install = INSTALL_LOCK
+        .try_lock()
+        .map_err(|_| "Обновление уже выполняется.")?;
+    let expected = expected_url(&version)?;
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if !exe.ends_with("Contents/MacOS/ibr-proxy")
+            || exe.starts_with("/Volumes")
+            || exe
+                .components()
+                .any(|c| c.as_os_str() == "AppTranslocation")
+        {
+            return Err("Установите IBR Proxy в папку «Программы» и запустите оттуда.".into());
+        }
     }
-    let url = format!(
-        "https://github.com/IBR-new/ibr-proxy-releases/releases/download/v{version}/{name}"
-    );
-    let mut response = Client::builder()
-        .https_only(true)
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(45))
+    let mut update = app
+        .updater_builder()
+        .timeout(Duration::from_secs(25))
         .build()
-        .map_err(|_| "Ошибка HTTP-клиента")?
-        .get(url)
-        .send()
+        .map_err(|e| format!("Не удалось подготовить обновление. {e}"))?
+        .check()
         .await
-        .map_err(|_| "Не удалось подключиться к GitHub")?;
-    if !response.status().is_success() {
-        return Err(format!("Ошибка загрузки HTTP {}", response.status()));
+        .map_err(|e| format!("Не удалось проверить пакет обновления. {e}"))?
+        .ok_or("Обновление больше не доступно.")?;
+    if update.version != version || update.download_url.as_str() != expected {
+        return Err("Версия или адрес пакета изменились. Повторите проверку обновлений.".into());
     }
-    let id = uuid::Uuid::new_v4();
-    let tmp = dir.join(format!(".ibr-{id}.part"));
-    let mut file = tokio::fs::File::create_new(&tmp)
+    update.timeout = Some(Duration::from_secs(1800));
+    let mut received = 0u64;
+    let mut last = 0;
+    let bytes = update
+        .download(
+            |chunk, total| {
+                received += chunk as u64;
+                if let Some(size) = total.filter(|v| *v > 0) {
+                    let percent = ((received * 100 / size).min(99)) as u32;
+                    if percent > last {
+                        last = percent;
+                        let _ = progress.send(percent);
+                    }
+                }
+            },
+            || {
+                let _ = progress.send(100);
+            },
+        )
         .await
-        .map_err(|e| format!("Нет доступа к загрузкам. {e}"))?;
-    let result = async {
-        let mut hash = Sha256::new();
-        let mut size = 0;
-        let mut last = 0;
-        while let Some(chunk) = response.chunk().await.map_err(|_| "Загрузка прервалась")?
-        {
-            size += chunk.len() as u64;
-            if size > asset.size {
-                return Err("Размер файла не совпадает".to_string());
-            }
-            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            hash.update(&chunk);
-            let percent = (size * 100 / asset.size) as u32;
-            if percent != last {
-                progress(percent);
-                last = percent;
-            }
-        }
-        file.sync_all().await.map_err(|e| e.to_string())?;
-        drop(file);
-        if size != asset.size
-            || hash
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                != digest
-        {
-            return Err("Проверка SHA-256 не пройдена. Файл удалён.".into());
-        }
-        let mut path = dir.join(&name);
-        if path.exists() {
-            path = dir.join(format!("{id}-{name}"));
-        }
-        tokio::fs::hard_link(&tmp, &path)
-            .await
-            .map_err(|e| format!("Не удалось сохранить файл. {e}"))?;
-        Ok(path)
+        .map_err(|e| format!("Не удалось скачать пакет или проверить его подпись. {e}"))?;
+
+    // Only interrupt connections after the signed payload has been verified.
+    let state = app.state::<AppState>();
+    let mut routes = state.app_routes.lock().await;
+    let status = crate::ipc_client::query_status_or_missing().await;
+    if matches!(
+        status.state,
+        TunnelState::Connecting | TunnelState::Stopping
+    ) {
+        return Err("Дождитесь переключения прокси и повторите обновление.".into());
     }
-    .await;
-    let _ = tokio::fs::remove_file(tmp).await;
-    result
+    if matches!(status.state, TunnelState::Active | TunnelState::Degraded) {
+        let _ = progress.send(101);
+        match crate::ipc_client::send_request(ServiceRequest::StopTunnel).await? {
+            ServiceResponse::Status(s) if s.state == TunnelState::Disconnected => {
+                *state.tunnel_status.write().await = s;
+            }
+            _ => return Err("Не удалось остановить туннель. Обновление отменено.".into()),
+        }
+    }
+    state.gateway.stop().await;
+    routes.clear();
+    let _ = progress.send(102);
+    tauri::async_runtime::spawn_blocking(move || update.install(bytes))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Установка не завершена. Прокси остановлен. {e}"))?;
+    // The Windows NSIS updater exits and relaunches the app itself.
+    #[cfg(target_os = "macos")]
+    app.request_restart();
+    Ok(())
 }
