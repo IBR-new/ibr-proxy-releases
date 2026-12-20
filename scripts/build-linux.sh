@@ -11,7 +11,10 @@ triple="$(rustc -vV | sed -n 's/^host: //p')"
 mkdir -p src-tauri/binaries target/linux
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --retry 3 https://api.github.com/repos/SagerNet/sing-box/releases/latest -o "$tmp/meta"
+headers=()
+if [[ -n ${GH_TOKEN:-} ]]; then headers=(-H "Authorization: Bearer $GH_TOKEN"); fi
+curl -fsS --retry 3 "${headers[@]}" https://api.github.com/repos/SagerNet/sing-box/releases/latest -o "$tmp/meta"
+unset GH_TOKEN headers
 read -r url digest < <(python3 - "$tmp/meta" "$sb" <<'PY'
 import json, sys
 release = json.load(open(sys.argv[1]))
