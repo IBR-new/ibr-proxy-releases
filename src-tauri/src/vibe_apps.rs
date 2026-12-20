@@ -113,6 +113,16 @@ fn resolve_gui_target(
         return (Some(target), Some(app.process_name.clone()), app.icon_data_url.clone());
     }
 
+    #[cfg(target_os = "linux")]
+    for name in exe_names {
+        let binary = name.trim_end_matches(".exe").to_ascii_lowercase();
+        if let Some(path) = find_cli_binary(&binary, exclude_path_substr) {
+            if require_path_substr.is_none_or(|part| path.to_string_lossy().contains(part)) {
+                return (Some(path.to_string_lossy().into_owned()), Some(binary), None);
+            }
+        }
+    }
+
     // 2. Fallback to well-known direct install paths
     if let Some(path) = find_first_existing(candidate_paths) {
         let icon = extract_icon_for_path(&path);

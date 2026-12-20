@@ -471,7 +471,7 @@ fn spawn_gui_app(
     let bypass_arg =
         "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;*.local;10.0.0.0/8;172.16.0.0/12;192.168.0.0/16";
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let mut cmd = Command::new(target);
         if chromium_flags {
@@ -501,7 +501,7 @@ fn spawn_gui_app(
         run_macos_open(&mut cmd)
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (target, port, chromium_flags, envs, proxy_arg, bypass_arg);
         Err("Запуск приложений поддерживается только на Windows и macOS.".into())
