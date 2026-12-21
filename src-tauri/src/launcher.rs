@@ -2,7 +2,7 @@ use directories::BaseDirs;
 use ibr_proxy_shared::models::{ProfileSecret, ProxyProfile};
 use ibr_proxy_shared::singbox_config::build_local_gateway_config;
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -47,7 +47,7 @@ struct GatewayInner {
     config_path: Option<PathBuf>,
     port: Option<u16>,
     profile_id: Option<String>,
-    launched_apps: BTreeSet<String>,
+    launched_apps: BTreeMap<String, Vec<Child>>,
 }
 
 impl Default for GatewayInner {
@@ -57,7 +57,7 @@ impl Default for GatewayInner {
             config_path: None,
             port: None,
             profile_id: None,
-            launched_apps: BTreeSet::new(),
+            launched_apps: BTreeMap::new(),
         }
     }
 }
@@ -98,14 +98,23 @@ impl GatewayInner {
         }
     }
 
+    fn prune_apps(&mut self) {
+        // A second launch may just focus an existing instance and exit immediately.
+        self.launched_apps.retain(|_, processes| {
+            processes.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
+            !processes.is_empty()
+        });
+    }
+
     fn snapshot(&mut self) -> GatewayStatus {
+        self.prune_apps();
         let active = self.is_child_alive();
         GatewayStatus {
             active,
             port: if active { self.port } else { None },
             profile_id: if active { self.profile_id.clone() } else { None },
             launched_apps: if active {
-                self.launched_apps.iter().cloned().collect()
+                self.launched_apps.keys().cloned().collect()
             } else {
                 Vec::new()
             },
@@ -265,8 +274,9 @@ impl LocalGateway {
         if matches!(item.launch_kind, LaunchKind::ElectronApp | LaunchKind::EnvGuiApp) {
             if let Some(proc_name) = item.process_name.as_deref() {
                 let launched_by_us = {
-                    let guard = self.inner.lock().await;
-                    guard.launched_apps.contains(&item.id)
+                    let mut guard = self.inner.lock().await;
+                    guard.prune_apps();
+                    guard.launched_apps.contains_key(&item.id)
                 };
                 if !system_proxy_active && !launched_by_us && is_process_running(proc_name) {
                     if !force_restart {
@@ -274,7 +284,7 @@ impl LocalGateway {
                             app_id: item.id.clone(),
                             app_name: item.name.clone(),
                             message: format!(
-                                "{} уже открыт напрямую без прокси. Перезапустить через прокси?",
+                                "{} уже запущен. Перезапустить через прокси?",
                                 item.name
                             ),
                         }));
@@ -296,27 +306,27 @@ impl LocalGateway {
         let port = self.ensure_running(profile, secret).await?;
         let envs = build_proxy_env_vars(port);
 
-        match item.launch_kind {
+        let process = match item.launch_kind {
             LaunchKind::ElectronApp => {
                 let target = item
                     .target_path
                     .as_deref()
                     .ok_or_else(|| format!("Не найден путь к {}", item.name))?;
-                spawn_gui_app(target, port, true, &envs)?;
+                spawn_gui_app(target, port, true, &envs)?
             }
             LaunchKind::EnvGuiApp => {
                 let target = item
                     .target_path
                     .as_deref()
                     .ok_or_else(|| format!("Не найден путь к {}", item.name))?;
-                spawn_gui_app(target, port, false, &envs)?;
+                spawn_gui_app(target, port, false, &envs)?
             }
             LaunchKind::IsolatedBrowser => {
                 let target = item
                     .target_path
                     .as_deref()
                     .ok_or_else(|| "Не найден установленный Chromium-браузер.".to_string())?;
-                spawn_isolated_browser(target, port, &envs)?;
+                spawn_isolated_browser(target, port, &envs)?
             }
             LaunchKind::CliAgent => {
                 #[cfg(target_os = "macos")]
@@ -329,15 +339,20 @@ impl LocalGateway {
                     .or(item.target_path.as_deref())
                     .ok_or_else(|| format!("Не найдена команда для {}", item.name))?;
                 spawn_proxied_terminal(&item.id, &item.name, Some(cli_cmd), port, &profile.name, &envs)?;
+                None
             }
             LaunchKind::AiTerminal => {
                 spawn_proxied_terminal(&item.id, &item.name, None, port, &profile.name, &envs)?;
+                None
             }
-        }
+        };
 
         let gateway = {
             let mut guard = self.inner.lock().await;
-            guard.launched_apps.insert(item.id.clone());
+            // macOS open and terminal launchers can exit before their windows close.
+            if let Some(child) = process {
+                guard.launched_apps.entry(item.id.clone()).or_default().push(child);
+            }
             guard.snapshot()
         };
 
@@ -480,7 +495,7 @@ fn spawn_gui_app(
     port: u16,
     chromium_flags: bool,
     envs: &[(String, String)],
-) -> Result<(), String> {
+) -> Result<Option<Child>, String> {
     let proxy_arg = format!("--proxy-server=socks5://127.0.0.1:{port}");
     let bypass_arg =
         "--proxy-bypass-list=<-loopback>;localhost;127.0.0.1;*.local;10.0.0.0/8;172.16.0.0/12;192.168.0.0/16";
@@ -498,8 +513,8 @@ fn spawn_gui_app(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("Не удалось запустить приложение: {e}"))?;
-        Ok(())
+            .map(Some)
+            .map_err(|e| format!("Не удалось запустить приложение: {e}"))
     }
 
     #[cfg(target_os = "macos")]
@@ -512,7 +527,7 @@ fn spawn_gui_app(
         if chromium_flags || is_electron_bundle(target) {
             cmd.arg("--args").arg(&proxy_arg).arg(bypass_arg);
         }
-        run_macos_open(&mut cmd)
+        run_macos_open(&mut cmd).map(|_| None)
     }
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -526,7 +541,7 @@ fn spawn_isolated_browser(
     target: &str,
     port: u16,
     envs: &[(String, String)],
-) -> Result<(), String> {
+) -> Result<Option<Child>, String> {
     let profile_dir = BaseDirs::new()
         .map(|b| b.data_local_dir().join("su.increase.ibr-proxy").join("ai-browser-profile"))
         .unwrap_or_else(|| std::env::temp_dir().join("ibr-proxy-ai-browser"));
@@ -554,8 +569,8 @@ fn spawn_isolated_browser(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("Не удалось открыть AI Браузер: {e}"))?;
-        Ok(())
+            .map(Some)
+            .map_err(|e| format!("Не удалось открыть AI Браузер: {e}"))
     }
 
     #[cfg(target_os = "macos")]
@@ -573,7 +588,7 @@ fn spawn_isolated_browser(
             "--no-first-run",
             "--no-default-browser-check",
         ]);
-        run_macos_open(&mut cmd)
+        run_macos_open(&mut cmd).map(|_| None)
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -684,5 +699,43 @@ fn spawn_proxied_terminal(
     {
         let _ = (app_id, app_name, cli_cmd, port, profile_name, envs);
         Err("Запуск терминала поддерживается только на Windows и macOS.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A real child that stays alive until the test closes its input.
+    fn waiting_child() -> Child {
+        #[cfg(windows)]
+        let mut cmd = Command::new("sort.exe");
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("cat");
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    #[test]
+    fn app_exit_and_relaunch_leave_gateway_and_other_apps_running() {
+        let mut gateway = GatewayInner::default();
+        gateway.child = Some(waiting_child());
+        let mut second_launch = waiting_child();
+        second_launch.wait().unwrap();
+        gateway.launched_apps.insert("a".into(), vec![waiting_child(), second_launch]);
+        gateway.launched_apps.insert("b".into(), vec![waiting_child()]);
+        assert_eq!(gateway.snapshot().launched_apps, ["a", "b"]);
+        assert_eq!(gateway.launched_apps["a"].len(), 1);
+
+        gateway.launched_apps.get_mut("a").unwrap()[0].wait().unwrap();
+        assert_eq!(gateway.snapshot().launched_apps, ["b"]);
+        gateway.launched_apps.insert("a".into(), vec![waiting_child()]);
+        assert_eq!(gateway.snapshot().launched_apps, ["a", "b"]);
+
+        for child in gateway.launched_apps.values_mut().flatten() {
+            child.wait().unwrap();
+        }
+        let status = gateway.snapshot();
+        assert!(status.active);
+        assert!(status.launched_apps.is_empty());
     }
 }

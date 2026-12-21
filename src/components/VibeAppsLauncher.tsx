@@ -140,7 +140,7 @@ export function VibeAppsLauncher() {
             const isLaunching = launchingAppId === item.id;
             const isRunningViaUs =
               gatewayStatus.active && gatewayStatus.launched_apps.includes(item.id);
-            const needsRestartConfirm = !isRunningViaUs && confirmRestartApp?.id === item.id;
+            const needsRestartConfirm = confirmRestartApp?.id === item.id;
 
             if (!item.installed) {
               return (
@@ -190,33 +190,31 @@ export function VibeAppsLauncher() {
                         </span>
                         {isRunningViaUs && (
                           <span
-                            className="w-1.5 h-1.5 rounded-full bg-[#22C55E]"
+                            className="w-1.5 h-1.5 shrink-0 rounded-full bg-[#22C55E]"
                             title="Запущено через IBR Proxy"
                           />
                         )}
                       </div>
-                      <div className="text-[11px] text-[var(--mute)] truncate">
-                        {item.subtitle}
-                      </div>
+                      {isRunningViaUs ? (
+                        <div role="status" className="text-[11px] text-[#4ADE80] truncate">
+                          Запущено
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[var(--mute)] truncate">
+                          {item.subtitle}
+                        </div>
+                      )}
                     </div>
                   </div>
 
-                  {isRunningViaUs && (
-                    <span
-                      role="status"
-                      className="shrink-0 px-3 py-1.5 text-[11.5px] font-semibold text-[#4ADE80]"
-                    >
-                      Запущено
-                    </span>
-                  )}
-                  {!isRunningViaUs && !needsRestartConfirm && (
+                  {!needsRestartConfirm && (
                     <button
                       type="button"
                       disabled={Boolean(launchingAppId)}
                       onClick={() => launchVibeApp(item.id, false)}
                       title={
                         hasProfile
-                          ? `Запустить ${item.name} через прокси`
+                          ? `${isRunningViaUs ? "Открыть" : "Запустить"} ${item.name} через прокси`
                           : "Сначала добавьте профиль прокси"
                       }
                       className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-semibold border border-[#E80F52]/40 bg-[#E80F52]/[0.11] text-[#F2F1EE] hover:bg-[#E80F52] hover:border-[#E80F52] hover:text-white transition-all cursor-pointer disabled:opacity-50"
@@ -226,7 +224,7 @@ export function VibeAppsLauncher() {
                       ) : (
                         <Play className="w-3 h-3 fill-current" />
                       )}
-                      <span>{isLaunching ? "Запуск..." : "Запустить"}</span>
+                      <span>{isLaunching ? "Запуск..." : isRunningViaUs ? "Открыть" : "Запустить"}</span>
                     </button>
                   )}
                 </div>
@@ -234,7 +232,7 @@ export function VibeAppsLauncher() {
                 {needsRestartConfirm && (
                   <div className="mt-2.5 pt-2.5 border-t border-white/[0.07] flex items-center justify-between gap-2">
                     <span className="text-[11px] text-[var(--mute)] leading-snug">
-                      Уже открыт без прокси. Перезапустить через прокси?
+                      Уже запущено. Перезапустить через прокси?
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
