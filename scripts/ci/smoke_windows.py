@@ -44,7 +44,9 @@ with open("proxy.json", "w") as f:
     json.dump({"log": {"level": "info", "output": "proxy.log"},
                "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": 19080}],
                "outbounds": [{"type": "direct", "tag": "direct"}],
-               "route": {"auto_detect_interface": True}}, f)
+               # A real proxy is remote and never sees the FakeIP answers of this machine's tunnel.
+               "dns": {"servers": [{"type": "udp", "tag": "own", "server": "8.8.8.8"}]},
+               "route": {"auto_detect_interface": True, "default_domain_resolver": "own"}}, f)
 proxy = subprocess.Popen([APP + r"\sing-box.exe", "run", "-c", "proxy.json"])
 try:
     pong = ipc({"cmd": "ping"})
@@ -76,6 +78,8 @@ try:
     time.sleep(1)
     log = open("proxy.log", errors="replace").read()
     note("149.154.167.51:443" in log, "Telegram traffic seen by the proxy")
+    for line in [l for l in log.splitlines() if "youtube" in l or "ERROR" in l][:4]:
+        print(f"::notice::proxy log: {line[:300]}")
     if failed:
         logs = ipc({"cmd": "get_logs", "payload": {"lines": 40}})
         print(json.dumps(logs, ensure_ascii=True)[:6000])

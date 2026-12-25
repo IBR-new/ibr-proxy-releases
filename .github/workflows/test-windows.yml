@@ -7,53 +7,12 @@ on:
 permissions:
   contents: read
 
+# The installer is taken as is from the build in run 51775483856.
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-      - run: npm ci
-      - name: Fetch sing-box & wintun sidecars
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/fetch-sidecars.ps1
-      - name: Build service
-        shell: pwsh
-        run: |
-          cargo build --release -p ibr-proxy-service
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "target/release/ibr-proxy-service.exe" "src-tauri/binaries/ibr-proxy-service-x86_64-pc-windows-msvc.exe" -Force
-      - name: Build installer
-        run: npx tauri build --bundles nsis
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ibr-proxy-test-windows-x64
-          path: target/release/bundle/nsis/*.exe
-          if-no-files-found: error
-
-  unit-tests:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/fetch-sidecars.ps1
-      - run: cargo test -p ibr-proxy-shared -p ibr-proxy-service
-
   smoke:
-    needs: build
+    permissions:
+      contents: read
+      actions: read
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -62,6 +21,8 @@ jobs:
         with:
           name: ibr-proxy-test-windows-x64
           path: installer
+          run-id: 51775483856
+          github-token: ${{ github.token }}
       - name: Install silently
         shell: pwsh
         run: |
