@@ -262,6 +262,33 @@ pub fn build_local_gateway_config(
     })
 }
 
+/// IPv6 address of the TUN interface; without it the OS sends IPv6 around the tunnel.
+const TUN_INET6: &str = "fdfe:dcba:9876::1/126";
+
+/// Telegram IPv4 networks, from https://core.telegram.org/resources/cidr.txt
+const TELEGRAM_INET4: &[&str] = &[
+    "91.105.192.0/23",
+    "91.108.4.0/22",
+    "91.108.8.0/22",
+    "91.108.12.0/22",
+    "91.108.16.0/22",
+    "91.108.20.0/22",
+    "91.108.56.0/22",
+    "149.154.160.0/20",
+    "185.76.151.0/24",
+];
+
+/// Drops IPv6 from the TUN inbound, for systems where IPv6 is disabled and
+/// the interface cannot get an IPv6 address. Returns false if there was none.
+pub fn strip_tun_ipv6(cfg: &mut Value) -> bool {
+    let Some(addresses) = cfg["inbounds"][0]["address"].as_array_mut() else {
+        return false;
+    };
+    let before = addresses.len();
+    addresses.retain(|a| !a.as_str().is_some_and(|a| a.contains(':')));
+    addresses.len() != before
+}
+
 struct ProcessMatchers {
     names: Vec<String>,
     exact_paths: Vec<String>,
@@ -445,6 +472,26 @@ pub fn build_tun_config(
         );
 
     let route_final = if payload.system_wide {
+        // Both rules go before "sniff": sniffing accepts the TCP connection first, so an app
+        // would see a dead IPv6 connection as established instead of falling back to IPv4.
+        let early_rules = [
+            json!({
+                "inbound": ["tun-in"],
+                "network": ["tcp"],
+                "ip_cidr": ["2000::/3"],
+                "action": "reject"
+            }),
+            // Telegram connects to bare IPs with its own protocol: nothing to sniff, and it
+            // stays on the proxy even while soft bypass sends other traffic direct.
+            json!({
+                "inbound": ["tun-in"],
+                "network": ["tcp"],
+                "ip_cidr": TELEGRAM_INET4,
+                "outbound": "proxy-out"
+            }),
+        ];
+        route_rules.splice(1..1, early_rules);
+
         // System-wide proxy mode: block IPv6 globally on TUN to prevent ISP IPv6 leaks
         route_rules.push(json!({
             "inbound": ["tun-in"],
@@ -508,7 +555,9 @@ pub fn build_tun_config(
     tun_inbound.insert("address".to_string(), json!(["172.19.0.1/30"]));
     if selective_mac {
         tun_inbound.insert("dns_mode".into(), json!("disabled"));
-        tun_inbound.insert("address".into(), json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"]));
+    }
+    if selective_mac || payload.system_wide {
+        tun_inbound.insert("address".into(), json!(["172.19.0.1/30", TUN_INET6]));
     }
     tun_inbound.insert("mtu".to_string(), json!(1400));
     tun_inbound.insert("auto_route".to_string(), json!(true));
@@ -817,6 +866,35 @@ mod tests {
             // Verify ExactExe curl.exe is NOT in process_name list (only in process_path)
             assert!(serialized.contains(r"C:\\Windows\\System32\\curl.exe"));
             assert!(!serialized.contains(r#""curl.exe""#));
+        }
+    }
+
+    #[test]
+    fn system_wide_captures_ipv6_and_pins_telegram_to_proxy() {
+        for (profile, secret) in sample_profiles() {
+            let id = profile.id.clone();
+            let mut payload = TunnelStartPayload {
+                profile, secret, system_wide: true, selected_apps: vec![],
+                extra_process_names: vec![], extra_path_regexes: vec![], kill_switch: false,
+            };
+            for bypass in [false, true] {
+                let mut cfg = build_tun_config(&payload, 54326, bypass);
+                run_singbox_check(&format!("telegram-{id}-{bypass}"), &cfg);
+                let rules = cfg["route"]["rules"].as_array().unwrap();
+                let pos = |f: &dyn Fn(&Value) -> bool| rules.iter().position(f).unwrap();
+                let sniff = pos(&|r| r["action"] == "sniff");
+                assert!(pos(&|r| r["ip_cidr"][0] == "2000::/3" && r["action"] == "reject") < sniff);
+                assert!(pos(&|r| r["ip_cidr"] == json!(TELEGRAM_INET4) && r["outbound"] == "proxy-out") < sniff);
+                assert_eq!(cfg["inbounds"][0]["address"], json!(["172.19.0.1/30", TUN_INET6]));
+                assert!(strip_tun_ipv6(&mut cfg));
+                assert_eq!(cfg["inbounds"][0]["address"], json!(["172.19.0.1/30"]));
+                assert!(!strip_tun_ipv6(&mut cfg));
+                run_singbox_check(&format!("telegram-v4-{id}-{bypass}"), &cfg);
+            }
+            // Selected-apps mode must not touch Telegram of the rest of the system.
+            payload.system_wide = false;
+            let cfg = build_tun_config(&payload, 54326, false);
+            assert!(!cfg.to_string().contains("149.154.160.0/20"));
         }
     }
 

@@ -2,7 +2,7 @@ use chrono::Utc;
 use ibr_proxy_shared::ipc::TunnelStartPayload;
 use ibr_proxy_shared::log_sanitizer::sanitize_log;
 use ibr_proxy_shared::models::{TunnelState, TunnelStatusPayload};
-use ibr_proxy_shared::singbox_config::build_tun_config;
+use ibr_proxy_shared::singbox_config::{build_tun_config, strip_tun_ipv6};
 use std::collections::VecDeque;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -311,7 +311,7 @@ impl TunnelController {
         std::fs::create_dir_all(&runtime_dir)
             .map_err(|e| format!("Не удалось создать runtime-папку: {e}"))?;
 
-        let cfg = build_tun_config(payload, port, soft_bypass);
+        let mut cfg = build_tun_config(payload, port, soft_bypass);
         let cfg_path = runtime_dir.join(format!("singbox-{}.json", uuid::Uuid::new_v4()));
         let cfg_text = serde_json::to_string_pretty(&cfg)
             .map_err(|e| format!("Ошибка сериализации конфига sing-box: {e}"))?;
@@ -325,9 +325,22 @@ impl TunnelController {
             let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
         }
 
-        let result = self
+        let mut result = self
             .start_checked(singbox_path, &cfg_path, payload, port)
             .await;
+        // With IPv6 disabled in the OS sing-box cannot assign the address and exits.
+        // There is no IPv6 traffic to capture then, so an IPv4-only TUN is enough.
+        if matches!(&result, Err(e) if e.contains("set ipv6")) && strip_tun_ipv6(&mut cfg) {
+            self.push_log("IPv6 в системе выключен — запускаем туннель только с IPv4.".into(), &[])
+                .await;
+            result = match std::fs::write(&cfg_path, cfg.to_string()) {
+                Ok(()) => {
+                    self.start_checked(singbox_path, &cfg_path, payload, port)
+                        .await
+                }
+                Err(e) => Err(format!("Не удалось записать временный конфиг sing-box: {e}")),
+            };
+        }
         if result.is_err() {
             let _ = std::fs::remove_file(&cfg_path);
         }
