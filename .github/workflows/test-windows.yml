@@ -1,36 +1,23 @@
-name: Test build (Windows, no release)
-
+name: Test macOS tunnel (no release)
 on:
   push:
     branches: ["test/**"]
-
 permissions:
   contents: read
-
-# The installer is taken as is from the build in run 51775483856.
 jobs:
-  smoke:
-    permissions:
-      contents: read
-      actions: read
-    runs-on: windows-latest
-    timeout-minutes: 10
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: ibr-proxy-test-windows-x64
-          path: installer
-          run-id: 51775483856
-          github-token: ${{ github.token }}
-      - name: Install silently
-        shell: pwsh
+      - uses: dtolnay/rust-toolchain@stable
+      - env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          $exe = Get-ChildItem installer/*.exe | Select-Object -First 1
-          $h = (Get-FileHash $exe -Algorithm SHA256).Hash
-          Write-Host "::notice::$($exe.Name) $($exe.Length) bytes sha256 $h"
-          Start-Process $exe -ArgumentList '/S' -Wait
-          Get-ChildItem "C:\Program Files\IBR Proxy"
-          Get-Service IBRProxyService
-      - name: Tunnel and Telegram check
-        run: python scripts/ci/smoke_windows.py
+          ./scripts/fetch-sidecars.sh
+          ls src-tauri/binaries
+          cp src-tauri/binaries/sing-box-aarch64-apple-darwin sing-box
+          cp sing-box src-tauri/binaries/sing-box
+          cargo test -p ibr-proxy-shared
+          cargo build -p ibr-proxy-shared --example dump
+      - run: sudo python3 scripts/ci/smoke_macos.py
