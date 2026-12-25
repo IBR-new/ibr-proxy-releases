@@ -11,13 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - env:
+      - name: Fetch
+        env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          ./scripts/fetch-sidecars.sh
-          ls src-tauri/binaries
-          cp src-tauri/binaries/sing-box-aarch64-apple-darwin sing-box
-          cp sing-box src-tauri/binaries/sing-box
-          cargo test -p ibr-proxy-shared
-          cargo build -p ibr-proxy-shared --example dump
-      - run: sudo python3 scripts/ci/smoke_macos.py
+        run: bash ./scripts/fetch-sidecars.sh
+      - name: Unit tests
+        run: cargo test -p ibr-proxy-shared
+      - name: Build config dumper
+        run: cargo build -p ibr-proxy-shared --example dump && cp src-tauri/binaries/sing-box sing-box
+      - name: Tunnel check
+        run: sudo python3 scripts/ci/smoke_macos.py
