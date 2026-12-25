@@ -1,7 +1,8 @@
-import json, os, socket, struct, subprocess, sys, time, urllib.request
+import json, os, socket, struct, subprocess, sys, time, traceback, urllib.request
+sys.excepthook = lambda *e: print("::error::" + "".join(traceback.format_exception(*e)).replace("\n", " | ")[:900])
 src = open("scripts/ci/smoke_windows.py").read()
 ns = {"struct": struct, "os": os, "time": time, "socket": socket}
-exec(src[src.index("def telegram"):src.index("with open(")], ns)
+exec(src[src.index("def telegram"):src.index('with open("proxy.json"')], ns)
 res = {}
 json.dump({"log": {"level": "info", "output": "proxy.log"},
            "inbounds": [{"type": "mixed", "listen": "127.0.0.1", "listen_port": 19080}],
