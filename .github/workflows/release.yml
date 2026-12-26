@@ -59,11 +59,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Intel runners build both targets; arm64 ones often never get allocated.
         include:
-          - runner: macos-latest
+          - runner: macos-15-intel
             target: aarch64-apple-darwin
             artifact: ibr-proxy-macos-arm64
-          - runner: macos-latest
+          - runner: macos-15-intel
             target: x86_64-apple-darwin
             artifact: ibr-proxy-macos-x64
     runs-on: ${{ matrix.runner }}
