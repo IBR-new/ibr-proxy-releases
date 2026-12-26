@@ -43,6 +43,19 @@ try {
     Copy-Item -Path $sbExe.FullName -Destination $destTriple -Force
     Write-Host "Installed sing-box.exe and sing-box-x86_64-pc-windows-msvc.exe"
 
+    # mihomo for the system-wide mode: the exact core shipped with Clash Verge Rev 2.4.7
+    $mihomoZip = Join-Path $tempDir "mihomo.zip"
+    $mihomoExtract = Join-Path $tempDir "mihomo"
+    Write-Host "Downloading mihomo v1.19.21..."
+    Invoke-WebRequest -Uri "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.21/mihomo-windows-amd64-v2-v1.19.21.zip" -OutFile $mihomoZip -UseBasicParsing
+    if ((Get-FileHash $mihomoZip -Algorithm SHA256).Hash -ne "d9c57912a5cd370e25a4377afb29f473430ecb10244157181a47dcb8eb872e4b") {
+        throw "mihomo checksum mismatch"
+    }
+    Expand-Archive -Path $mihomoZip -DestinationPath $mihomoExtract -Force
+    $mihomoExe = Get-ChildItem -Path $mihomoExtract -Filter "*.exe" -Recurse | Select-Object -First 1
+    Copy-Item -Path $mihomoExe.FullName -Destination (Join-Path $binDir "ibr-mihomo.exe") -Force
+    Copy-Item -Path $mihomoExe.FullName -Destination (Join-Path $binDir "ibr-mihomo-x86_64-pc-windows-msvc.exe") -Force
+
     # Download official Wintun 0.14.1 (amd64)
     $wintunUrl = "https://www.wintun.net/builds/wintun-0.14.1.zip"
     $wintunZip = Join-Path $tempDir "wintun-0.14.1.zip"

@@ -4,6 +4,11 @@
     "beforeBuildCommand": "npm.cmd run build"
   },
   "bundle": {
+    "externalBin": [
+      "binaries/sing-box",
+      "binaries/ibr-mihomo",
+      "binaries/ibr-proxy-service"
+    ],
     "resources": {
       "binaries/wintun.dll": "wintun.dll"
     },
@@ -11,7 +16,10 @@
       "nsis": {
         "installMode": "perMachine",
         "installerHooks": "./windows/hooks.nsh",
-        "languages": ["Russian", "English"],
+        "languages": [
+          "Russian",
+          "English"
+        ],
         "displayLanguageSelector": false
       }
     }

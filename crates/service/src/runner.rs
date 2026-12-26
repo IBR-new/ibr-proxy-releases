@@ -1,6 +1,7 @@
 use chrono::Utc;
 use ibr_proxy_shared::ipc::TunnelStartPayload;
 use ibr_proxy_shared::log_sanitizer::sanitize_log;
+use ibr_proxy_shared::mihomo_config::{self, build_mihomo_config};
 use ibr_proxy_shared::models::{TunnelState, TunnelStatusPayload};
 use ibr_proxy_shared::singbox_config::{build_tun_config, strip_tun_ipv6};
 use std::collections::VecDeque;
@@ -19,6 +20,22 @@ use crate::network_guard;
 
 const TUN_START_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_LOG_LINES: usize = 400;
+
+/// Which core runs the tunnel. The system-wide mode uses mihomo where it is bundled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Core {
+    SingBox,
+    Mihomo,
+}
+
+impl Core {
+    fn name(self) -> &'static str {
+        match self {
+            Core::SingBox => "sing-box",
+            Core::Mihomo => "mihomo",
+        }
+    }
+}
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -311,7 +328,19 @@ impl TunnelController {
         std::fs::create_dir_all(&runtime_dir)
             .map_err(|e| format!("Не удалось создать runtime-папку: {e}"))?;
 
-        let mut cfg = build_tun_config(payload, port, soft_bypass);
+        let mihomo = if payload.system_wide && mihomo_config::supports(&payload.profile) {
+            resolve_core_binary("ibr-mihomo")
+        } else {
+            None
+        };
+        let (core, core_path) = match mihomo.as_deref() {
+            Some(path) => (Core::Mihomo, path),
+            None => (Core::SingBox, singbox_path),
+        };
+        let mut cfg = match core {
+            Core::Mihomo => build_mihomo_config(payload, port, soft_bypass),
+            Core::SingBox => build_tun_config(payload, port, soft_bypass),
+        };
         let cfg_path = runtime_dir.join(format!("singbox-{}.json", uuid::Uuid::new_v4()));
         let cfg_text = serde_json::to_string_pretty(&cfg)
             .map_err(|e| format!("Ошибка сериализации конфига sing-box: {e}"))?;
@@ -326,16 +355,18 @@ impl TunnelController {
         }
 
         let mut result = self
-            .start_checked(singbox_path, &cfg_path, payload, port)
+            .start_checked(core, core_path, &cfg_path, payload, port)
             .await;
         // With IPv6 disabled in the OS sing-box cannot assign the address and exits.
         // There is no IPv6 traffic to capture then, so an IPv4-only TUN is enough.
-        if matches!(&result, Err(e) if e.contains("set ipv6")) && strip_tun_ipv6(&mut cfg) {
+        if core == Core::SingBox
+            && matches!(&result, Err(e) if e.contains("set ipv6"))
+            && strip_tun_ipv6(&mut cfg) {
             self.push_log("IPv6 в системе выключен — запускаем туннель только с IPv4.".into(), &[])
                 .await;
             result = match std::fs::write(&cfg_path, cfg.to_string()) {
                 Ok(()) => {
-                    self.start_checked(singbox_path, &cfg_path, payload, port)
+                    self.start_checked(core, core_path, &cfg_path, payload, port)
                         .await
                 }
                 Err(e) => Err(format!("Не удалось записать временный конфиг sing-box: {e}")),
@@ -356,39 +387,46 @@ impl TunnelController {
 
     async fn start_checked(
         self: &Arc<Self>,
-        singbox_path: &Path,
+        core: Core,
+        core_path: &Path,
         cfg_path: &Path,
         payload: &TunnelStartPayload,
         port: u16,
     ) -> Result<u16, String> {
-        self.stage("Проверяем конфигурацию sing-box…".into()).await;
-        let mut check = Command::new(singbox_path);
-        check
-            .arg("check")
-            .arg("-c")
-            .arg(cfg_path)
-            .kill_on_drop(true);
+        let core_name = core.name();
+        let core_dir = cfg_path.parent().unwrap_or(Path::new("."));
+        self.stage(format!("Проверяем конфигурацию {core_name}…"))
+            .await;
+        let mut check = Command::new(core_path);
+        match core {
+            Core::SingBox => check.arg("check").arg("-c").arg(cfg_path),
+            Core::Mihomo => check.arg("-t").arg("-d").arg(core_dir).arg("-f").arg(cfg_path),
+        };
+        check.kill_on_drop(true);
         #[cfg(windows)]
         check.creation_flags(CREATE_NO_WINDOW);
         let output = tokio::time::timeout(Duration::from_secs(8), check.output())
             .await
-            .map_err(|_| "Проверка конфигурации sing-box не завершилась за 8 с.")?
-            .map_err(|e| format!("Не удалось проверить конфигурацию sing-box: {e}"))?;
+            .map_err(|_| format!("Проверка конфигурации {core_name} не завершилась за 8 с."))?
+            .map_err(|e| format!("Не удалось проверить конфигурацию {core_name}: {e}"))?;
         let secrets = payload.secret.secret_values();
         if !output.status.success() {
-            let err = sanitize_log(&String::from_utf8_lossy(&output.stderr), &secrets);
-            return Err(format!("Конфигурация sing-box отклонена: {err}"));
+            // mihomo reports config errors on stdout
+            let text = [output.stdout.as_slice(), output.stderr.as_slice()].concat();
+            let err = sanitize_log(&String::from_utf8_lossy(&text), &secrets);
+            return Err(format!("Конфигурация {core_name} отклонена: {err}"));
         }
 
         let mut diagnostics = Vec::new();
         for attempt in 1..=2 {
             self.stage(format!("Запускаем TUN · попытка {attempt} из 2"))
                 .await;
-            let mut cmd = Command::new(singbox_path);
-            cmd.arg("run")
-                .arg("-c")
-                .arg(cfg_path)
-                .stdin(Stdio::null())
+            let mut cmd = Command::new(core_path);
+            match core {
+                Core::SingBox => cmd.arg("run").arg("-c").arg(cfg_path),
+                Core::Mihomo => cmd.arg("-d").arg(core_dir).arg("-f").arg(cfg_path),
+            };
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
@@ -396,8 +434,14 @@ impl TunnelController {
             cmd.creation_flags(CREATE_NO_WINDOW);
             let mut child = cmd
                 .spawn()
-                .map_err(|e| format!("Не удалось запустить sing-box: {e}"))?;
+                .map_err(|e| format!("Не удалось запустить {core_name}: {e}"))?;
             let tail = Arc::new(Mutex::new(VecDeque::<String>::new()));
+            // mihomo opens its local port even when the TUN fails, so its log decides.
+            let (tun_tx, tun_rx) = tokio::sync::watch::channel(match core {
+                Core::SingBox => Some(true),
+                Core::Mihomo => None,
+            });
+            let tun_tx = Arc::new(tun_tx);
             let mut readers = Vec::new();
             let streams: Vec<Box<dyn tokio::io::AsyncRead + Unpin + Send>> = vec![
                 Box::new(child.stdout.take().unwrap()),
@@ -407,9 +451,17 @@ impl TunnelController {
                 let ctrl = Arc::clone(self);
                 let sec = secrets.clone();
                 let tail = Arc::downgrade(&tail);
+                let tun_tx = Arc::clone(&tun_tx);
                 readers.push(tokio::spawn(async move {
                     let mut lines = BufReader::new(stream).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
+                        if core == Core::Mihomo {
+                            if line.contains("[TUN] Tun adapter listening at") {
+                                tun_tx.send_replace(Some(true));
+                            } else if line.contains("Start TUN listening error") {
+                                tun_tx.send_replace(Some(false));
+                            }
+                        }
                         ctrl.push_log(line.clone(), &sec).await;
                         if let Some(tail) = tail.upgrade() {
                             let clean = sanitize_log(&line, &sec);
@@ -428,7 +480,14 @@ impl TunnelController {
             let failure = loop {
                 if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                     break Some(format!(
-                        "sing-box завершился ({status}). Проверьте права службы и другие VPN."
+                        "{core_name} завершился ({status}). Проверьте права службы и другие VPN."
+                    ));
+                }
+                let tun_state = *tun_rx.borrow();
+                if tun_state == Some(false) {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+                    break Some(format!(
+                        "{core_name} не смог создать TUN. Проверьте права службы и другие VPN."
                     ));
                 }
                 let elapsed = started.elapsed().as_secs();
@@ -442,7 +501,7 @@ impl TunnelController {
                 if tokio::time::Instant::now() >= deadline {
                     break None;
                 }
-                if matches!(
+                if tun_state == Some(true) && matches!(
                     tokio::time::timeout_at(deadline, TcpStream::connect(("127.0.0.1", port)))
                         .await,
                     Ok(Ok(_))
@@ -458,15 +517,15 @@ impl TunnelController {
             if failure.is_none() {
                 tokio::time::timeout(Duration::from_secs(2), child.kill())
                     .await
-                    .map_err(|_| "Не удалось остановить зависший процесс sing-box за 2 с.")?
-                    .map_err(|e| format!("Не удалось остановить sing-box: {e}"))?;
+                    .map_err(|_| format!("Не удалось остановить зависший процесс {core_name} за 2 с."))?
+                    .map_err(|e| format!("Не удалось остановить {core_name}: {e}"))?;
             }
             for reader in readers {
                 let _ = tokio::time::timeout(Duration::from_millis(250), reader).await;
             }
             let lines = tail.lock().await;
             let details = if lines.is_empty() {
-                "sing-box не записал сообщений.".into()
+                format!("{core_name} не записал сообщений.")
             } else {
                 lines.iter().cloned().collect::<Vec<_>>().join("\n")
             };
@@ -602,10 +661,14 @@ fn find_free_local_port() -> Result<u16, String> {
 }
 
 pub fn resolve_singbox_binary() -> Option<PathBuf> {
-    let bin_name = if cfg!(windows) {
-        "sing-box.exe"
+    resolve_core_binary("sing-box")
+}
+
+fn resolve_core_binary(name: &str) -> Option<PathBuf> {
+    let bin_name = &if cfg!(windows) {
+        format!("{name}.exe")
     } else {
-        "sing-box"
+        name.to_string()
     };
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -656,6 +719,7 @@ mod startup_tests {
             })).unwrap();
             ctrl.inner.lock().await.state = TunnelState::Connecting;
             ctrl.start_checked(
+                Core::SingBox,
                 &self.0.join("fake-core"),
                 &self.0.join("test.json"),
                 &payload,
