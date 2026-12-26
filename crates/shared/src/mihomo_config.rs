@@ -200,7 +200,8 @@ pub fn build_mihomo_config(
         "bind-address": "127.0.0.1",
         "mixed-port": watchdog_port,
         "unified-delay": true,
-        "profile": { "store-selected": false, "store-fake-ip": false },
+        // Apps keep using the addresses they were given before a restart of the core.
+        "profile": { "store-selected": false, "store-fake-ip": true },
         "tun": {
             "enable": true,
             "stack": "gvisor",

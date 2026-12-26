@@ -323,6 +323,12 @@ impl TunnelController {
         };
 
         if let Some(mut child) = child_opt {
+            // mihomo saves its fake-ip table only on a graceful exit
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                let _ = Command::new("/bin/kill").arg(pid.to_string()).status().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
             let _ = child.kill().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
