@@ -33,6 +33,7 @@
     "shortDescription": "Простой менеджер прокси для выбранных приложений (Windows и macOS)",
     "externalBin": [
       "binaries/sing-box",
+      "binaries/ibr-mihomo",
       "binaries/ibr-proxy-service"
     ],
     "icon": [

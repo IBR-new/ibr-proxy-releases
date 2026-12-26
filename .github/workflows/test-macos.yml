@@ -1,0 +1,73 @@
+name: Test build (macOS, no release)
+
+on:
+  push:
+    branches: ["test/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Either runner can build for Apple Silicon; the arm64 queue is often long.
+        runner: [macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - run: npm ci
+      - run: bash ./scripts/build-macos.sh aarch64-apple-darwin
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Check the bundle
+        run: |
+          app="target/aarch64-apple-darwin/release/bundle/macos/IBR Proxy.app"
+          codesign --verify --deep --strict "$app"
+          for b in ibr-proxy-service ibr-mihomo sing-box; do lipo -archs "$app/Contents/MacOS/$b" | grep -qx arm64; done
+          echo "::notice::$(ls "$app/Contents/MacOS" | tr '\n' ' ') $(shasum -a 256 target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ibr-proxy-test-macos-arm64-from-${{ matrix.runner }}
+          path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  smoke:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash ./scripts/fetch-sidecars.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: cargo build -p ibr-proxy-service
+      - run: sudo python3 scripts/ci/smoke_macos.py
+
+  unit-tests:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [ibr-proxy-shared, ibr-proxy-service]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash ./scripts/fetch-sidecars.sh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: cargo test -p ${{ matrix.crate }}

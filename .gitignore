@@ -10,7 +10,9 @@ Thumbs.db
 # Downloaded/built sidecar binaries (fetched via scripts/fetch-sidecars.*)
 src-tauri/binaries/*.exe
 src-tauri/binaries/*.dll
+src-tauri/binaries/sing-box
 src-tauri/binaries/sing-box-*
+src-tauri/binaries/ibr-mihomo*
 src-tauri/binaries/ibr-proxy-service*
 !src-tauri/binaries/.gitkeep
 

@@ -11,5 +11,5 @@ fn main() {
         "extra_path_regexes": [], "kill_switch": true
     }))
     .unwrap();
-    println!("{}", build_mihomo_config(&payload, 54322, false));
+    println!("{}", build_mihomo_config(&payload, 54322, false, &[]));
 }

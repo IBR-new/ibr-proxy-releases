@@ -22,7 +22,14 @@ const DIRECT_NETWORKS: &[&str] = &[
 ];
 const DIRECT_NETWORKS6: &[&str] = &["::1/128", "fe80::/10", "fc00::/7", "ff00::/8"];
 
-const OWN_PROCESSES: &[&str] = &["ibr-proxy.exe", "ibr-proxy-service.exe", "sing-box.exe"];
+const OWN_PROCESSES: &[&str] = &[
+    "ibr-proxy.exe",
+    "ibr-proxy-service.exe",
+    "sing-box.exe",
+    "ibr-proxy",
+    "ibr-proxy-service",
+    "sing-box",
+];
 
 /// Whether UDP can go through this proxy; otherwise it is rejected, never sent directly.
 fn udp_enabled(profile: &ProxyProfile) -> bool {
@@ -142,10 +149,12 @@ pub fn supports(profile: &ProxyProfile) -> bool {
 }
 
 /// Full config for the system-wide mode. JSON is valid YAML, which mihomo reads.
+/// `nameservers` is empty when mihomo can read them from the system itself.
 pub fn build_mihomo_config(
     payload: &TunnelStartPayload,
     watchdog_port: u16,
     soft_bypass: bool,
+    nameservers: &[String],
 ) -> Value {
     let bypass = soft_bypass && !payload.kill_switch;
 
@@ -176,7 +185,14 @@ pub fn build_mihomo_config(
         rules.push(format!("MATCH,{PROXY}"));
     }
 
-    json!({
+    // Clash defaults to public Chinese resolvers; use the ones of this computer.
+    let nameservers = if nameservers.is_empty() {
+        json!(["system"])
+    } else {
+        json!(nameservers)
+    };
+
+    let mut config = json!({
         "mode": "rule",
         "log-level": "info",
         "ipv6": true,
@@ -187,7 +203,6 @@ pub fn build_mihomo_config(
         "profile": { "store-selected": false, "store-fake-ip": false },
         "tun": {
             "enable": true,
-            "device": "ibr-tun",
             "stack": "gvisor",
             "auto-route": true,
             "strict-route": false,
@@ -210,12 +225,16 @@ pub fn build_mihomo_config(
                 "+.internal",
                 "+.home"
             ],
-            // Clash defaults to public Chinese resolvers; use the ones of this computer.
-            "nameserver": ["system"]
+            "nameserver": nameservers
         },
         "proxies": [build_proxy(&payload.profile, &payload.secret)],
         "rules": rules
-    })
+    });
+    // macOS only accepts utunN names, which mihomo picks itself.
+    if !cfg!(target_os = "macos") {
+        config["tun"]["device"] = json!("ibr-tun");
+    }
+    config
 }
 
 #[cfg(test)]
@@ -246,7 +265,7 @@ mod tests {
 
     #[test]
     fn tun_matches_clash_verge() {
-        let cfg = build_mihomo_config(&payload(ProxyProtocol::Socks5, true, true), 5000, false);
+        let cfg = build_mihomo_config(&payload(ProxyProtocol::Socks5, true, true), 5000, false, &[]);
         assert_eq!(cfg["tun"]["stack"], "gvisor");
         assert_eq!(cfg["tun"]["strict-route"], false);
         assert!(cfg["tun"].get("mtu").is_none());
@@ -263,7 +282,7 @@ mod tests {
             payload(ProxyProtocol::Socks5, false, true),
             payload(ProxyProtocol::Http, true, true),
         ] {
-            let cfg = build_mihomo_config(&p, 5000, false);
+            let cfg = build_mihomo_config(&p, 5000, false, &[]);
             let rules = rules(&cfg);
             assert_eq!(rules[rules.len() - 2], "NETWORK,UDP,REJECT");
             assert!(cfg["proxies"][0].get("udp").is_none());
@@ -272,10 +291,10 @@ mod tests {
 
     #[test]
     fn soft_bypass_respects_kill_switch_and_keeps_watchdog_on_proxy() {
-        let open = build_mihomo_config(&payload(ProxyProtocol::Socks5, true, false), 5000, true);
+        let open = build_mihomo_config(&payload(ProxyProtocol::Socks5, true, false), 5000, true, &[]);
         assert_eq!(rules(&open)[0], "IN-PORT,5000,PROXY");
         assert_eq!(rules(&open).last(), Some(&"MATCH,DIRECT"));
-        let strict = build_mihomo_config(&payload(ProxyProtocol::Socks5, true, true), 5000, true);
+        let strict = build_mihomo_config(&payload(ProxyProtocol::Socks5, true, true), 5000, true, &[]);
         assert_eq!(rules(&strict).last(), Some(&"MATCH,PROXY"));
     }
 }

@@ -1,4 +1,5 @@
 mod ipc_server;
+mod mac_dns;
 mod macos_daemon;
 mod network_guard;
 mod runner;
@@ -121,6 +122,20 @@ fn run_console_mode(args: &[String]) {
 
         let ctrl_c_tx = tx.clone();
         tokio::spawn(async move {
+            // launchd stops the service with SIGTERM
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                if let Ok(mut term) = signal(SignalKind::terminate()) {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+            #[cfg(not(unix))]
             let _ = tokio::signal::ctrl_c().await;
             let _ = ctrl_c_tx.send(true);
         });

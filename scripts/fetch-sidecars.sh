@@ -57,3 +57,19 @@ else
 fi
 chmod +x "${BIN_DIR}/sing-box"
 "${BIN_DIR}/sing-box" version
+
+# mihomo for the system-wide mode: the exact core shipped with Clash Verge Rev 2.4.7
+download_mihomo() {
+  local asset="$1" triple="$2" sum="$3"
+  curl -fsSL --retry 3 "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.21/${asset}-v1.19.21.gz" -o "${TMP_DIR}/${asset}.gz"
+  echo "${sum}  ${TMP_DIR}/${asset}.gz" | shasum -a 256 -c -
+  gunzip -c "${TMP_DIR}/${asset}.gz" > "${BIN_DIR}/ibr-mihomo-${triple}"
+  chmod +x "${BIN_DIR}/ibr-mihomo-${triple}"
+}
+download_mihomo mihomo-darwin-arm64 aarch64-apple-darwin 044dc61263cd810436862e19e6616fbacf7106c666ccc805ce8f0f6fbd0e178b
+download_mihomo mihomo-darwin-amd64-v2 x86_64-apple-darwin fd909354e96df2825c429eed1d90aff706297a933c50af116203435c228e3e34
+if [[ "${HOST_ARCH}" == "arm64" ]]; then
+  cp "${BIN_DIR}/ibr-mihomo-aarch64-apple-darwin" "${BIN_DIR}/ibr-mihomo"
+else
+  cp "${BIN_DIR}/ibr-mihomo-x86_64-apple-darwin" "${BIN_DIR}/ibr-mihomo"
+fi

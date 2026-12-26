@@ -55,6 +55,7 @@ pub mod platform {
             .args(["bootout", "system", PLIST_PATH])
             .status();
         let _ = fs::remove_file(PLIST_PATH);
+        crate::mac_dns::platform::restore()?;
         Ok(())
     }
 }

@@ -80,7 +80,19 @@ impl TunnelController {
         ctrl
     }
 
+    #[cfg(target_os = "macos")]
+    async fn restore_dns(&self) {
+        let line = match crate::mac_dns::platform::restore() {
+            Ok(false) => return,
+            Ok(true) => "Системный DNS возвращён.".to_string(),
+            Err(e) => format!("Не удалось вернуть системный DNS: {e}"),
+        };
+        self.push_log(line, &[]).await;
+    }
+
     pub async fn cleanup_orphans(&self) {
+        #[cfg(target_os = "macos")]
+        self.restore_dns().await;
         let runtime_dir = self.runtime_dir().await;
         if let Ok(entries) = std::fs::read_dir(&runtime_dir) {
             for entry in entries.flatten() {
@@ -283,6 +295,8 @@ impl TunnelController {
         }
 
         self.stop_child_only().await;
+        #[cfg(target_os = "macos")]
+        self.restore_dns().await;
 
         {
             let mut guard = self.inner.lock().await;
@@ -337,8 +351,27 @@ impl TunnelController {
             Some(path) => (Core::Mihomo, path),
             None => (Core::SingBox, singbox_path),
         };
+        #[cfg(target_os = "macos")]
+        let dns = if core == Core::Mihomo {
+            match crate::mac_dns::platform::current() {
+                Ok(saved) => Some(saved),
+                Err(e) => {
+                    self.push_log(format!("Системный DNS не изменён: {e}"), &[])
+                        .await;
+                    None
+                }
+            }
+        } else {
+            self.restore_dns().await;
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let nameservers = dns.as_ref().map(|d| d.resolvers.clone()).unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        let nameservers: Vec<String> = Vec::new();
+
         let mut cfg = match core {
-            Core::Mihomo => build_mihomo_config(payload, port, soft_bypass),
+            Core::Mihomo => build_mihomo_config(payload, port, soft_bypass, &nameservers),
             Core::SingBox => build_tun_config(payload, port, soft_bypass),
         };
         let cfg_path = runtime_dir.join(format!("singbox-{}.json", uuid::Uuid::new_v4()));
@@ -374,6 +407,15 @@ impl TunnelController {
         }
         if result.is_err() {
             let _ = std::fs::remove_file(&cfg_path);
+        }
+        #[cfg(target_os = "macos")]
+        if result.is_err() {
+            self.restore_dns().await;
+        } else if let Some(saved) = &dns {
+            if let Err(e) = crate::mac_dns::platform::apply(saved) {
+                self.push_log(format!("Не удалось сменить системный DNS: {e}"), &[])
+                    .await;
+            }
         }
         result
     }

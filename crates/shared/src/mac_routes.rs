@@ -28,7 +28,7 @@ fn parse(table: &str, running: bool) -> BTreeSet<String> {
             continue;
         }
         // Only discount one service tunnel, and only while its child is alive.
-        if running && gateway == "172.19.0.1" && own.get_or_insert(interface) == &interface {
+        if running && matches!(gateway, "172.19.0.1" | "198.18.0.1") && own.get_or_insert(interface) == &interface {
             continue;
         }
         interfaces.insert(interface.to_owned());
