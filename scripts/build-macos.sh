@@ -48,6 +48,8 @@ trap 'rm -rf "${STAGE_DIR}"' EXIT
 
 ditto "${APP_PATH}" "${STAGE_DIR}/IBR Proxy.app"
 ln -s /Applications "${STAGE_DIR}/Applications"
+# Keeps Spotlight from listing the copy inside a mounted image as one more installed app.
+touch "${STAGE_DIR}/.metadata_never_index"
 
 cat > "${STAGE_DIR}/Первое открытие на macOS.txt" <<'EOF'
 IBR Proxy - памятка первого запуска на macOS (без платной нотаризации Apple)

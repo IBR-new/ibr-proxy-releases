@@ -56,7 +56,7 @@ with open("proxy.json", "w") as f:
 proxy = subprocess.Popen([APP + r"\sing-box.exe", "run", "-c", "proxy.json"])
 try:
     pong = ipc({"cmd": "ping"})
-    note("0.1.7-test.1" in json.dumps(pong), f"service: {pong}")
+    note(json.load(open("src-tauri/tauri.conf.json", encoding="utf-8"))["version"] in json.dumps(pong), f"service: {pong}")
     payload = {"profile": {"id": "t", "name": "T", "protocol": "socks5", "host": "127.0.0.1", "port": 19080},
                "secret": {}, "system_wide": True, "selected_apps": [], "extra_process_names": [],
                "extra_path_regexes": [], "kill_switch": True}
