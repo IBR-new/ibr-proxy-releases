@@ -537,6 +537,22 @@ fn spawn_gui_app(
     }
 }
 
+/// `--proxy-server` does not cover UDP, so WebRTC would reveal the real IP through STUN.
+/// Chrome obeys the policy switch. Edge applies it only from the second page of each tab,
+/// so there a bundled extension removes WebRTC from pages altogether.
+fn webrtc_guard_args(target: &str, data_dir: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let mut args = vec!["--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()];
+    let name = target.to_ascii_lowercase();
+    if name.contains("msedge") || name.contains("microsoft edge") {
+        let dir = data_dir.join("webrtc-guard");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("manifest.json"), include_str!("../webrtc-guard/manifest.json"))?;
+        std::fs::write(dir.join("block.js"), include_str!("../webrtc-guard/block.js"))?;
+        args.push(format!("--load-extension={}", dir.to_string_lossy()));
+    }
+    Ok(args)
+}
+
 fn spawn_isolated_browser(
     target: &str,
     port: u16,
@@ -546,6 +562,8 @@ fn spawn_isolated_browser(
         .map(|b| b.data_local_dir().join("su.increase.ibr-proxy").join("ai-browser-profile"))
         .unwrap_or_else(|| std::env::temp_dir().join("ibr-proxy-ai-browser"));
     let _ = std::fs::create_dir_all(&profile_dir);
+    let webrtc_args = webrtc_guard_args(target, profile_dir.parent().unwrap_or(&profile_dir))
+        .map_err(|e| format!("Не удалось защитить AI Браузер от утечки WebRTC: {e}"))?;
 
     let user_data_arg = format!("--user-data-dir={}", profile_dir.to_string_lossy());
     let proxy_arg = format!("--proxy-server=socks5://127.0.0.1:{port}");
@@ -561,7 +579,8 @@ fn spawn_isolated_browser(
             bypass_arg,
             "--no-first-run",
             "--no-default-browser-check",
-        ]);
+        ])
+        .args(&webrtc_args);
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -587,13 +606,14 @@ fn spawn_isolated_browser(
             bypass_arg,
             "--no-first-run",
             "--no-default-browser-check",
-        ]);
+        ])
+        .args(&webrtc_args);
         run_macos_open(&mut cmd).map(|_| None)
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (target, port, envs, user_data_arg, proxy_arg, bypass_arg);
+        let _ = (target, port, envs, user_data_arg, proxy_arg, bypass_arg, webrtc_args);
         Err("Запуск AI Браузера поддерживается только на Windows и macOS.".into())
     }
 }
@@ -737,5 +757,25 @@ mod tests {
         let status = gateway.snapshot();
         assert!(status.active);
         assert!(status.launched_apps.is_empty());
+    }
+
+    #[test]
+    fn webrtc_guard_covers_chrome_and_edge() {
+        let dir = std::env::temp_dir().join(format!("ibr-webrtc-{}", uuid::Uuid::new_v4()));
+        let policy = "--webrtc-ip-handling-policy=disable_non_proxied_udp";
+
+        let chrome = webrtc_guard_args("/Applications/Google Chrome.app", &dir).unwrap();
+        assert_eq!(chrome, [policy]);
+
+        for edge in [r"C:\Edge\Application\msedge.exe", "/Applications/Microsoft Edge.app"] {
+            let args = webrtc_guard_args(edge, &dir).unwrap();
+            assert_eq!(args[0], policy);
+            let extension = std::path::Path::new(args[1].strip_prefix("--load-extension=").unwrap());
+            let manifest = std::fs::read(extension.join("manifest.json")).unwrap();
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+            let script = manifest["content_scripts"][0]["js"][0].as_str().unwrap();
+            assert!(extension.join(script).is_file());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
